@@ -1,0 +1,8 @@
+# From https://www.ruby-lang.org/en/news/2026/11/18/ruby-4-0-10-released/
+sha256  1537f7a6003c436546ecab6b48b6e7725a9af2328f45a8af7f42f41c5df90ab8  ruby-4.0.10.tar.xz
+sha512  d3fdb00e08165526065ce84a4606cdcfb9fb04ad8cfb0b516a403382cfc25e1aeed9ee4a13abdff98ebfd7241eaf32303fd7c385ef63e58c17689da88b80d847  ruby-4.0.10.tar.xz
+
+# License files, Locally calculated
+sha256  a74812486cffbdc55141a5d9f165d782cbb202660d827622ec966237d4717b99  LEGAL
+sha256  4ebe48076b3ee165fbb9350aa8a9552f8043c8ed8a7edca2089133d33c1ea45f  COPYING
+sha256  36a9a6e7347214bbba599a412617204e65bff065dcbe5c46f5cb454c80de9eb0  BSDL

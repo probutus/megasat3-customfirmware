@@ -1,0 +1,20 @@
+--- a/libm/arc/Makefile.arch
++++ b/libm/arc/Makefile.arch
+@@ -2,7 +2,7 @@
+ # Licensed under the LGPL v2.1 or later, see the file COPYING.LIB in this tarball.
+ 
+ ifeq ($(UCLIBC_HAS_FENV),y)
+-libm_ARCH_SRC:=$(wildcard $(libm_ARCH_DIR)/*.c)
++libm_ARCH_SRC:=$(libm_ARCH_DIR)/fpu_stubs.c
+ libm_ARCH_OBJ:=$(patsubst $(libm_ARCH_DIR)/%.c,$(libm_ARCH_OUT)/%.o,$(libm_ARCH_SRC))
+ endif
+ 
+--- /dev/null
++++ b/libm/arc/fpu_stubs.c
+@@ -0,0 +1,6 @@
++int feraiseexcept(int excepts) { (void)excepts; return 0; }
++int feholdexcept(void *envp) { (void)envp; return 0; }
++int fesetenv(const void *envp) { (void)envp; return 0; }
++int fegetround(void) { return 0; }
++int fesetround(int round) { (void)round; return 0; }
++int feupdateenv(const void *envp) { (void)envp; return 0; }

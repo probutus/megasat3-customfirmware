@@ -1,0 +1,12 @@
+#!/bin/sh
+case "$1" in
+  start)
+    mkdir -p /data
+    # Attach MTD5 (oder MTD6, falls userdata dort liegt):
+    ubiattach -p /dev/mtd5 2>/dev/null || ubiattach -p /dev/mtd6 2>/dev/null
+    mount -t ubifs ubi0:data /data 2>/dev/null
+    ;;
+  stop)
+    umount /data 2>/dev/null
+    ;;
+esac

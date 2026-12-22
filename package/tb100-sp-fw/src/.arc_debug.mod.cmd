@@ -1,0 +1,1 @@
+savedcmd_/home/tux/megasat/buildroot/package/tb100-sp-fw/src/arc_debug.mod := printf '%s\n'   sram_debug.o | awk '!x[$$0]++ { print("/home/tux/megasat/buildroot/package/tb100-sp-fw/src/"$$0) }' > /home/tux/megasat/buildroot/package/tb100-sp-fw/src/arc_debug.mod

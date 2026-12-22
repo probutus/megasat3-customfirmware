@@ -1,0 +1,4 @@
+# From https://archive.apache.org/dist/apr/apr-util-1.6.6.tar.bz2.sha256
+sha256  aa77dd25f036731b7246abbfbebe6cc813b42799b62c874bc82bd4e1f90f2918  apr-util-1.6.6.tar.bz2
+# Locally calculated
+sha256  ef5609d18601645ad6fe22c6c122094be40e976725c1d0490778abacc836e7a2  LICENSE

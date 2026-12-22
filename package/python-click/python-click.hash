@@ -1,0 +1,5 @@
+# md5, sha256 from https://pypi.org/pypi/click/json
+md5  c14d89eb9273f2ece4ae6cb7d3b0ed90  click-8.5.1.tar.gz
+sha256  9bbfada76703fd1d784b83eea012e3e8c6a001a876543ef104fa56aaaeb072b4  click-8.5.1.tar.gz
+# Locally computed sha256 checksums
+sha256  9a8ad106a394e853bfe21f42f4e72d592819a22805d991b5f3275029292b658d  LICENSE.txt

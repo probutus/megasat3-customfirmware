@@ -1,0 +1,11 @@
+config DVB_TB100_FE
+	tristate "Abilis TB10x DVB Frontend Wrapper and Allegro A8297 LNB support"
+	depends on DVB_CORE && I2C && OF && GPIOLIB
+	default m
+	help
+	  Support for the Abilis TB10x Device-Tree DVB frontend attach wrapper
+	  (MxL584/MxL544/MxL25x) and the Allegro A8297 dual LNB power controller.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called tb100_fe.
+

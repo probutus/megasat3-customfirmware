@@ -1,0 +1,22 @@
+#!/bin/sh
+case "$1" in
+  start)
+    printf "Starting ntpd: "
+    start-stop-daemon -S -q -x /usr/sbin/ntpd -- -p 0.de.pool.ntp.org -p 1.de.pool.ntp.org
+    [ $? = 0 ] && echo "OK" || echo "FAIL"
+    ;;
+  stop)
+    printf "Stopping ntpd: "
+    start-stop-daemon -K -q -x /usr/sbin/ntpd
+    [ $? = 0 ] && echo "OK" || echo "FAIL"
+    ;;
+  restart)
+    "$0" stop
+    "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+    ;;
+esac
+

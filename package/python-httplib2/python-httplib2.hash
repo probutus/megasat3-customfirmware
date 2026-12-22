@@ -1,0 +1,5 @@
+# md5, sha256 from https://pypi.org/pypi/httplib2/json
+md5  61c2a054468f59da08155d4addaedc87  httplib2-0.32.1.tar.gz
+sha256  37900eb8a74576bd99fc39ae1dc8409f95f965d45b56cbcb2194bb55f58a90e1  httplib2-0.32.1.tar.gz
+# Locally computed sha256 checksums
+sha256  589eec38f72df2be203711d3b8cbece9b908c5e7ff00bc3cab7f63bae9e366b4  LICENSE

@@ -1,0 +1,6 @@
+config BR2_PACKAGE_TB100_SP_FW
+	bool "tb100-sp-fw"
+	help
+	  Custom ARC600 Service Processor Firmware (tb100_sp_fw.hex)
+	  for Megasat / ALi SoC.
+

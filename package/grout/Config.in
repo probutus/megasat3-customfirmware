@@ -1,0 +1,42 @@
+config BR2_PACKAGE_GROUT
+	bool "grout"
+	depends on BR2_PACKAGE_DPDK_ARCH_SUPPORTS # dpdk
+	depends on BR2_TOOLCHAIN_HAS_THREADS # dpdk
+	depends on BR2_USE_MMU # dpdk, numactl, libecoli
+	depends on BR2_TOOLCHAIN_GCC_AT_LEAST_13 # C23 enum underlying types
+	depends on BR2_TOOLCHAIN_HEADERS_AT_LEAST_4_19 # dpdk
+	depends on BR2_TOOLCHAIN_USES_GLIBC # dpdk
+	depends on BR2_TOOLCHAIN_HAS_ATOMIC # numactl
+	depends on !BR2_STATIC_LIBS # libecoli
+	depends on BR2_USE_WCHAR # libecoli
+	select BR2_PACKAGE_DPDK
+	select BR2_PACKAGE_LIBEVENT
+	select BR2_PACKAGE_NUMACTL
+	select BR2_PACKAGE_LIBECOLI
+	select BR2_PACKAGE_LIBMNL
+	select BR2_PACKAGE_LIBPCAP
+	help
+	  Graph router based on DPDK
+
+if BR2_PACKAGE_GROUT
+
+config BR2_PACKAGE_GROUT_GRTCPDUMP
+	bool "grtcpdump"
+	select BR2_PACKAGE_BASH # runtime
+	select BR2_PACKAGE_BUSYBOX_SHOW_OTHERS # bash
+	select BR2_PACKAGE_JQ # runtime
+	select BR2_PACKAGE_TCPDUMP # runtime
+	help
+	  Install grtcpdump, a tcpdump wrapper for grout
+	  interfaces. It needs bash, jq and tcpdump at runtime.
+
+endif
+
+comment "grout needs a glibc toolchain w/ dynamic library, threads, wchar, gcc >= 13, headers >= 4.19"
+	depends on BR2_USE_MMU
+	depends on BR2_PACKAGE_DPDK_ARCH_SUPPORTS
+	depends on BR2_TOOLCHAIN_HAS_ATOMIC
+	depends on !BR2_TOOLCHAIN_HAS_THREADS || \
+		!BR2_TOOLCHAIN_USES_GLIBC || \
+		!BR2_TOOLCHAIN_GCC_AT_LEAST_13 || \
+		!BR2_TOOLCHAIN_HEADERS_AT_LEAST_4_19

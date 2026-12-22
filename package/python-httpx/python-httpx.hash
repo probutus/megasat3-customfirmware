@@ -1,0 +1,5 @@
+# md5, sha256 from https://pypi.org/pypi/httpx/json
+md5  fd11dfa70c0a15bd1bb6a40af706cab0  httpx-0.29.0.tar.gz
+sha256  700928ee6c1f4213795e67c47eba8f8553639069fea89199f71d654e38edc593  httpx-0.29.0.tar.gz
+# Locally computed sha256 checksums
+sha256  4ec59d544f12b5f539a3a716fd321ac58ccd8030b465221f2c880200cdf28d8d  LICENSE.md

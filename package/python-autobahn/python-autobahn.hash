@@ -1,0 +1,5 @@
+# md5, sha256 from https://pypi.org/pypi/autobahn/json
+md5  3fc0a3461949051290282072c5d88c9a  autobahn-26.11.2.tar.gz
+sha256  01565594de3e1d1aaec7145ef7d6d67ec1c1f51412f6aa426e33f8b787b17bef  autobahn-26.11.2.tar.gz
+# Locally computed sha256 checksums
+sha256  ff61657bfe1984c96d932fc0423268097b4b588bc57d47c26e8d680250d6c76d  LICENSE

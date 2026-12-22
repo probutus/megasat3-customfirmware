@@ -1,0 +1,5 @@
+config BR2_PACKAGE_TB100_WEBIF
+	bool "tb100-webif"
+	help
+	  Custom web interface (/www) for Megasat IP-Server 3 (TB100).
+

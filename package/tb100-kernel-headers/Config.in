@@ -1,0 +1,4 @@
+config BR2_PACKAGE_TB100_KERNEL_HEADERS
+	bool "tb100-kernel-headers"
+	help
+	  Downloads and prepares Linux 3.10.56 headers for all out-of-tree modules.

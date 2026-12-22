@@ -1,0 +1,17 @@
+kernel/drivers/media/dvb-frontends/lnbp21.ko:
+kernel/drivers/media/dvb-frontends/dvb_dummy_fe.ko:
+kernel/arch/arc/oprofile/oprofile.ko:
+extra/tb100_lpu.ko: extra/tb100_stream_proc_drv.ko
+extra/tb100_stream_proc_drv.ko:
+extra/tb100_mdscr.ko:
+extra/mxl584.ko:
+extra/tb100_tsm.ko:
+extra/stv090x.ko:
+extra/stv6120.ko:
+extra/create_fe.ko: extra/mxl584.ko extra/stv6120.ko
+extra/tb100_otp.ko:
+extra/tb100_adapter.ko: extra/tb100_lpu.ko extra/tb100_stream_proc_drv.ko extra/create_fe.ko extra/mxl584.ko extra/stv6120.ko extra/tb100_demux.ko extra/tb100_tsm.ko
+extra/tb100_demux.ko: extra/tb100_tsm.ko
+extra/tb100_sp_test_if.ko: extra/tb100_stream_proc_drv.ko
+extra/mxl101.ko:
+extra/mxl258.ko:

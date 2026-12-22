@@ -1,0 +1,39 @@
+#!/bin/sh
+
+case "$1" in
+  start)
+    echo "Starting network..."
+    ifconfig lo 127.0.0.1 up
+
+    MODE="dhcp"
+    IP=""
+    MASK="255.255.255.0"
+    GW=""
+    [ -f /data/network.conf ] && . /data/network.conf
+
+    if [ "$MODE" = "static" ] && [ -n "$IP" ]; then
+      echo "Configuring static IP $IP on eth0..."
+      ifconfig eth0 "$IP" netmask "${MASK:-255.255.255.0}" up
+      route del default 2>/dev/null
+      [ -n "$GW" ] && route add default gw "$GW"
+    else
+      echo "Starting udhcpc on eth0..."
+      ifconfig eth0 up
+      udhcpc -b -i eth0 -p /var/run/udhcpc.eth0.pid
+    fi
+
+    route add -net 224.0.0.0 netmask 240.0.0.0 dev eth0 2>/dev/null
+    ;;
+  stop)
+    killall udhcpc 2>/dev/null
+    ifconfig eth0 down 2>/dev/null
+    ;;
+  restart)
+    "$0" stop
+    "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+    ;;
+esac

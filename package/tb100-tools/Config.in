@@ -1,0 +1,5 @@
+config BR2_PACKAGE_TB100_TOOLS
+	bool "tb100-tools"
+	help
+	  Userspace tools and utilities for Abilis TB10x platforms (fw_tool, etc.).
+

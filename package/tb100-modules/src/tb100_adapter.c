@@ -1,0 +1,464 @@
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/slab.h>
+#include <linux/list.h>
+#include <linux/err.h>
+#include <linux/fs.h>
+#include <linux/file.h>
+#include <linux/kthread.h>
+#include <linux/delay.h>
+#include <linux/mutex.h>
+#include <linux/dvb/dmx.h>
+#include <asm/uaccess.h>
+
+#include "dvbdev.h"
+#include "dvb_demux.h"
+#include "dmxdev.h"
+#include "dvb_frontend.h"
+#include "tb100_dvb.h"
+
+#define LPU_IOC_RESET   0x40044c3d
+#define LPU_IOC_GET_CFG 0x80044c3c
+#define LPU_IOC_SET_CFG 0x40044c3b
+
+struct tb100_adapter_priv {
+	struct dvb_adapter *dvb_adapter; /* Offset 0x00 */
+	struct tb100_fe_handle *fe_wrap; /* Offset 0x04 */
+	struct tb100_demux *demux;       /* Offset 0x08 */
+	struct tb100_dvblpu *dvblpu;     /* Offset 0x0c */
+
+	/* Native LPU -> DVR0 Kernel-Brücke (ohne sec0-Node in /dev) */
+	struct dvb_device sec_dev_copy;
+	const struct file_operations *sec_fops;
+	struct dvb_device *dvr_dev;
+	struct dvb_device *dmx_dev;
+	struct dmxdev *dmxdev;
+
+	struct file_operations orig_dmx_fops;
+	struct file_operations wrap_dmx_fops;
+
+	struct mutex pump_lock;
+	struct task_struct *pump_task;
+};
+
+static long tb100_wrap_dmx_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct dmxdev_filter *dmxdevfilter = file ? file->private_data : NULL;
+	struct dmxdev *dmxdev = dmxdevfilter ? dmxdevfilter->dev : NULL;
+	struct tb100_adapter_priv *priv = NULL;
+	struct dvb_device *iter;
+
+	if (dmxdev && dmxdev->dvbdev && dmxdev->dvbdev->adapter) {
+		list_for_each_entry(iter, &dmxdev->dvbdev->adapter->device_list, list_head) {
+			if (iter->type == DVB_DEVICE_DEMUX && iter->fops) {
+				priv = container_of(iter->fops, struct tb100_adapter_priv, wrap_dmx_fops);
+				break;
+			}
+		}
+	}
+
+	if (!priv || !priv->orig_dmx_fops.unlocked_ioctl) {
+		pr_err("tb100_adapter: wrap_dmx_ioctl: missing priv or orig unlocked_ioctl\n");
+		return -ENODEV;
+	}
+
+	if (cmd == DMX_SET_PES_FILTER && arg) {
+		struct dmx_pes_filter_params *p = (struct dmx_pes_filter_params *)arg;
+		long ret;
+
+		p->input = DMX_IN_FRONTEND;
+		p->output = DMX_OUT_DECODER;
+		p->pes_type = DMX_PES_OTHER;
+		p->flags = DMX_IMMEDIATE_START;
+
+		ret = priv->orig_dmx_fops.unlocked_ioctl(file, cmd, arg);
+		if (ret == 0 && dmxdevfilter)
+			dmxdevfilter->params.pes.output = DMX_OUT_TS_TAP;
+		else if (ret < 0)
+			pr_err("tb100_adapter: DMX_SET_PES_FILTER(pid=%u) failed: %ld\n", p->pid, ret);
+		return ret;
+	}
+
+	return priv->orig_dmx_fops.unlocked_ioctl(file, cmd, arg);
+}
+
+static int tb100_lpu_pump_fn(void *data)
+{
+	struct tb100_adapter_priv *priv = data;
+	struct file *filp = NULL;
+	char devpath[64];
+	u8 *buf;
+	mm_segment_t old_fs;
+	loff_t pos = 0;
+	u32 val = 0;
+	int adap_num = priv->dvb_adapter ? priv->dvb_adapter->num : -1;
+	int retry;
+
+	pr_info("tb100_adapter[%d]: LPU pump thread starting (minor=%d)...\n",
+	        adap_num, priv->sec_dev_copy.minor);
+
+	buf = kmalloc(188 * 348, GFP_KERNEL);
+	if (!buf) {
+		pr_err("tb100_adapter[%d]: kmalloc failed for LPU buffer\n", adap_num);
+		return -ENOMEM;
+	}
+
+	snprintf(devpath, sizeof(devpath), "/dev/dvb/adapter%d/sec0", adap_num);
+
+	/* Warten bis mdev -s das Device /dev/dvb/adapterX/sec0 angelegt hat (max. 10s) */
+	for (retry = 0; retry < 50 && !kthread_should_stop(); retry++) {
+		filp = filp_open(devpath, O_RDONLY | O_NONBLOCK, 0);
+		if (!IS_ERR(filp))
+			break;
+		filp = NULL;
+		msleep(200);
+	}
+
+	if (!filp) {
+		pr_err("tb100_adapter[%d]: could not open %s after 10s (check mdev -s)\n",
+		       adap_num, devpath);
+		kfree(buf);
+		return -ENODEV;
+	}
+
+	pr_info("tb100_adapter[%d]: opened %s successfully\n", adap_num, devpath);
+
+	if (filp->f_op && filp->f_op->unlocked_ioctl) {
+		long r1, r2, r3;
+		old_fs = get_fs();
+		set_fs(KERNEL_DS);
+		val = 0;
+		r1 = filp->f_op->unlocked_ioctl(filp, LPU_IOC_RESET, 0);
+		r2 = filp->f_op->unlocked_ioctl(filp, LPU_IOC_GET_CFG, (unsigned long)&val);
+		r3 = filp->f_op->unlocked_ioctl(filp, LPU_IOC_SET_CFG, 0);
+		set_fs(old_fs);
+		pr_info("tb100_adapter[%d]: LPU ioctls: reset=%ld get_cfg=%ld (val=0x%x) set_cfg=%ld\n",
+		        adap_num, r1, r2, val, r3);
+	} else {
+		pr_warn("tb100_adapter[%d]: %s has no unlocked_ioctl\n", adap_num, devpath);
+	}
+
+	while (!kthread_should_stop()) {
+		ssize_t n;
+
+		old_fs = get_fs();
+		set_fs(KERNEL_DS);
+		n = filp->f_op->read(filp, (char __user *)buf, 188 * 348, &pos);
+		set_fs(old_fs);
+
+		if (n >= 188) {
+			if (priv->dmxdev && priv->dmxdev->dvr_buffer.data) {
+				ssize_t free_sp = dvb_ringbuffer_free(&priv->dmxdev->dvr_buffer);
+				ssize_t to_write = (n <= free_sp) ? n : (free_sp - (free_sp % 188));
+				if (to_write >= 188) {
+					dvb_ringbuffer_write(&priv->dmxdev->dvr_buffer, buf, to_write);
+					wake_up_interruptible(&priv->dmxdev->dvr_buffer.queue);
+				}
+			}
+			msleep_interruptible(10);
+		} else if (n < 0 && n != -EAGAIN && n != -EWOULDBLOCK) {
+			pr_err_ratelimited("tb100_adapter[%d]: LPU read error: %zd\n", adap_num, n);
+			msleep_interruptible(50);
+		} else {
+			msleep_interruptible(25);
+		}
+	}
+
+	filp_close(filp, NULL);
+	kfree(buf);
+	pr_info("tb100_adapter[%d]: LPU pump thread stopped cleanly\n", adap_num);
+	return 0;
+}
+
+struct tb100_fe_handle *tb100_adapter_register_frontend(struct device *dev,
+                                                        struct device_node *np,
+                                                        struct dvb_adapter *dvb_adap)
+{
+	struct tb100_fe_handle *fe_wrap;
+	int ret;
+
+	fe_wrap = tb100_attach_fe_children(NULL, np, dev);
+	if (!fe_wrap) {
+		ret = -ENXIO;
+		goto err_msg;
+	}
+
+	if (!IS_ERR(fe_wrap)) {
+		if (!fe_wrap->fe) {
+			ret = -ENXIO;
+			goto err_detach_wrap;
+		}
+		ret = dvb_register_frontend(dvb_adap, fe_wrap->fe);
+		if (ret >= 0)
+			return fe_wrap;
+
+		dvb_frontend_detach(fe_wrap->fe);
+err_detach_wrap:
+		tb100_detach_fe_and_children(fe_wrap);
+	} else {
+		ret = PTR_ERR(fe_wrap);
+	}
+
+err_msg:
+	dev_err(dev, "Frontend creation failed.\n");
+	return ERR_PTR(ret);
+}
+EXPORT_SYMBOL(tb100_adapter_register_frontend);
+
+static int tb100_adapter_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *np = dev->of_node;
+	struct device_node *child_np;
+	struct platform_device *ts_mux_pdev, *wfb_pdev, *sp_pdev;
+	struct tb100_adapter_priv *priv;
+	struct tb100_fe_handle *fe_wrap;
+	struct list_head *pos, *tmp;
+	u32 tsin_port;
+	u32 phandle;
+	u8 tsin_flags = 0;
+	short adapter_nums[2] = { 0, -1 };
+	int ret;
+
+	if (!np)
+		return -EINVAL;
+
+	ret = of_property_read_u32(np, "tsin-port", &tsin_port);
+	if (ret)
+		return ret;
+
+	ret = of_property_read_u32(np, "adapter-ts-mux", &phandle);
+	if (ret)
+		return ret;
+	child_np = of_find_node_by_phandle(phandle);
+	if (!child_np)
+		return -EINVAL;
+	ts_mux_pdev = of_find_device_by_node(child_np);
+	if (!ts_mux_pdev)
+		return -EINVAL;
+
+	ret = of_property_read_u32(np, "adapter-wfb", &phandle);
+	if (ret)
+		return ret;
+	child_np = of_find_node_by_phandle(phandle);
+	if (!child_np)
+		return -EINVAL;
+	wfb_pdev = of_find_device_by_node(child_np);
+	if (!wfb_pdev)
+		return -EINVAL;
+
+	ret = of_property_read_u32(np, "adapter-stream-proc", &phandle);
+	if (ret)
+		return ret;
+	child_np = of_find_node_by_phandle(phandle);
+	if (!child_np)
+		return -EINVAL;
+	sp_pdev = of_find_device_by_node(child_np);
+	if (!sp_pdev)
+		return -EINVAL;
+
+	if (of_find_property(np, "tsin-parallel", NULL))
+		tsin_flags |= 0x01;
+	if (of_find_property(np, "tsin-clk-falling", NULL))
+		tsin_flags |= 0x02;
+	if (of_find_property(np, "tsin-lsb-first", NULL))
+		tsin_flags |= 0x04;
+
+	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
+	mutex_init(&priv->pump_lock);
+	platform_set_drvdata(pdev, priv);
+
+	priv->dvb_adapter = kzalloc(sizeof(*priv->dvb_adapter), GFP_KERNEL);
+	if (!priv->dvb_adapter) {
+		ret = -ENOMEM;
+		goto err_free_priv;
+	}
+
+	adapter_nums[0] = (short)tsin_port;
+	ret = dvb_register_adapter(priv->dvb_adapter,
+	                           "Abilis TB100 DVB framework",
+	                           THIS_MODULE, dev, adapter_nums);
+	if (ret < 0)
+		goto err_free_adapter;
+
+	fe_wrap = tb100_attach_fe_children(NULL, np, dev);
+	if (!fe_wrap) {
+		ret = -ENXIO;
+		dev_err(dev, "Frontend creation failed.\n");
+		priv->fe_wrap = ERR_PTR(ret);
+	} else if (!IS_ERR(fe_wrap)) {
+		if (!fe_wrap->fe) {
+			ret = -ENXIO;
+			goto err_detach_wrap;
+		}
+		ret = dvb_register_frontend(priv->dvb_adapter, fe_wrap->fe);
+		if (ret < 0) {
+			dvb_frontend_detach(fe_wrap->fe);
+err_detach_wrap:
+			tb100_detach_fe_and_children(fe_wrap);
+			dev_err(dev, "Frontend creation failed.\n");
+			priv->fe_wrap = ERR_PTR(ret);
+			goto err_unreg_adapter;
+		}
+		priv->fe_wrap = fe_wrap;
+	} else {
+		ret = PTR_ERR(fe_wrap);
+		tb100_detach_fe_and_children(fe_wrap);
+		dev_err(dev, "Frontend creation failed.\n");
+		priv->fe_wrap = fe_wrap;
+		goto err_unreg_adapter;
+	}
+
+	priv->demux = tb100_demux_create(priv->dvb_adapter, ts_mux_pdev, wfb_pdev,
+	                                 tsin_port, tsin_port + 0x10, tsin_flags,
+	                                 tsin_port + 0x10, tsin_port + 0x20);
+	if (IS_ERR(priv->demux)) {
+		ret = PTR_ERR(priv->demux);
+		goto err_cleanup_devices;
+	}
+
+	priv->dvblpu = tb100_dvblpu_create(priv->dvb_adapter, sp_pdev,
+	                                   tsin_port + 0x10, tsin_port + 0x10);
+	if (!priv->dvblpu) {
+		ret = -ENODEV;
+		tb100_demux_release(priv->demux);
+		goto err_cleanup_devices;
+	}
+
+	/*
+	 * 1. demux0->unlocked_ioctl wrappen (erzwingt DMX_OUT_DECODER für Hardware-Routing)
+	 * 2. sec0 aus /dev entfernen (damit minisatip es nicht als CI-Slot missversteht)
+	 *    und den LPU-Kernel-Pump direkt mit dvr0 verbinden
+	 */
+	{
+		struct dvb_device *dvbdev, *next_dev, *secdev = NULL;
+		list_for_each_entry_safe(dvbdev, next_dev, &priv->dvb_adapter->device_list, list_head) {
+			if (dvbdev->type == DVB_DEVICE_SEC)
+				secdev = dvbdev;
+			else if (dvbdev->type == DVB_DEVICE_DVR)
+				priv->dvr_dev = dvbdev;
+			else if (dvbdev->type == DVB_DEVICE_DEMUX)
+				priv->dmx_dev = dvbdev;
+		}
+                list_for_each_entry(dvbdev, &priv->dvb_adapter->device_list, list_head) {
+			if (dvbdev->type == DVB_DEVICE_SEC)
+				secdev = dvbdev;
+			else if (dvbdev->type == DVB_DEVICE_DVR)
+				priv->dvr_dev = dvbdev;
+			else if (dvbdev->type == DVB_DEVICE_DEMUX)
+				priv->dmx_dev = dvbdev;
+		}
+
+		if (priv->dmx_dev && priv->dmx_dev->fops) {
+			priv->orig_dmx_fops = *priv->dmx_dev->fops;
+			priv->wrap_dmx_fops = *priv->dmx_dev->fops;
+			priv->wrap_dmx_fops.unlocked_ioctl = tb100_wrap_dmx_ioctl;
+			priv->dmx_dev->fops = &priv->wrap_dmx_fops;
+		}
+        	if (secdev && priv->dvr_dev) {
+        		priv->sec_dev_copy = *secdev;
+        		priv->sec_fops = secdev->fops;
+        		priv->dmxdev = priv->dvr_dev->priv;
+        		priv->pump_task = kthread_run(tb100_lpu_pump_fn, priv,
+        		                              "tb100_lpu_%d", priv->dvb_adapter->num);
+        		if (IS_ERR(priv->pump_task)) {
+        			pr_err("tb100_adapter: kthread_run failed for adapter %d\n",
+        			       priv->dvb_adapter->num);
+        			priv->pump_task = NULL;
+        		} else {
+        			dev_info(dev, "Adapter %d: native LPU -> dvr0 kernel pump active\n",
+        			         priv->dvb_adapter->num);
+                	}
+ 		}
+
+	}
+
+	return 0;
+
+err_cleanup_devices:
+	list_for_each_safe(pos, tmp, &priv->dvb_adapter->device_list) {
+		struct dvb_device *dvbdev = list_entry(pos, struct dvb_device, list_head);
+		if (dvbdev->type == DVB_DEVICE_FRONTEND) {
+			dvb_unregister_frontend(dvbdev->priv);
+			dvb_frontend_detach(dvbdev->priv);
+			if (priv->fe_wrap) {
+				tb100_detach_fe_and_children(priv->fe_wrap);
+				priv->fe_wrap = NULL;
+			}
+		}
+	}
+
+err_unreg_adapter:
+	dvb_unregister_adapter(priv->dvb_adapter);
+err_free_adapter:
+	kfree(priv->dvb_adapter);
+err_free_priv:
+	kfree(priv);
+	platform_set_drvdata(pdev, NULL);
+	return ret;
+}
+
+static int tb100_adapter_remove(struct platform_device *pdev)
+{
+	struct tb100_adapter_priv *priv = platform_get_drvdata(pdev);
+	struct list_head *pos, *tmp;
+
+	if (!priv)
+		return 0;
+
+	if (priv->pump_task) {
+		kthread_stop(priv->pump_task);
+		priv->pump_task = NULL;
+	}
+
+	tb100_demux_release(priv->demux);
+	tb100_dvblpu_destroy(priv->dvblpu);
+
+	list_for_each_safe(pos, tmp, &priv->dvb_adapter->device_list) {
+		struct dvb_device *dvbdev = list_entry(pos, struct dvb_device, list_head);
+		if (dvbdev->type == DVB_DEVICE_FRONTEND) {
+			dvb_unregister_frontend(dvbdev->priv);
+			dvb_frontend_detach(dvbdev->priv);
+			if (priv->fe_wrap) {
+				tb100_detach_fe_and_children(priv->fe_wrap);
+				priv->fe_wrap = NULL;
+			}
+		}
+	}
+
+	dvb_unregister_adapter(priv->dvb_adapter);
+	kfree(priv->dvb_adapter);
+	kfree(priv);
+	platform_set_drvdata(pdev, NULL);
+
+	return 0;
+}
+
+static const struct of_device_id tb100_adapter_dt_ids[] = {
+	{ .compatible = "abilis,tb100-dvb-adapter" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, tb100_adapter_dt_ids);
+
+static struct platform_driver tb100_adapter_plat_driver = {
+	.probe  = tb100_adapter_probe,
+	.remove = tb100_adapter_remove,
+	.driver = {
+		.name           = "tb100_adapter",
+		.owner          = THIS_MODULE,
+		.of_match_table = tb100_adapter_dt_ids,
+	},
+};
+
+module_platform_driver(tb100_adapter_plat_driver);
+
+MODULE_VERSION("0.2.6");
+MODULE_DESCRIPTION("Generic DVB framework adapter driver with native LPU->DVR pump for Abilis TB100.");
+MODULE_AUTHOR("Christian Ruppert <christian.ruppert@abilis.com>");
+MODULE_LICENSE("GPL");
+

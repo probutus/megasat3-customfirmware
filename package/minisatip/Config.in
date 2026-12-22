@@ -1,0 +1,9 @@
+config BR2_PACKAGE_MINISATIP
+	bool "minisatip"
+	depends on BR2_INSTALL_LIBSTDCPP
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	help
+	  minisatip is a multi-threaded SAT>IP server for Linux using
+	  local DVB-S2, DVB-C, DVB-T or ATSC cards.
+
+	  https://github.com

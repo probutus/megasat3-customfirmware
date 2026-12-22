@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Megasat SAT>IP Web-TV</title>
+<script src="mpegts.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, sans-serif; background: #121418; color: #e6e8ec; display: flex; height: 100vh; overflow: hidden; }
+  #sidebar { width: 320px; background: #1a1d24; border-right: 1px solid #2c313c; display: flex; flex-direction: column; }
+  #header { padding: 14px; border-bottom: 1px solid #2c313c; }
+  #header h2 { font-size: 16px; margin-bottom: 10px; color: #4da3ff; }
+  #search { width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid #383e4c; background: #121418; color: #fff; font-size: 14px; }
+  #count { font-size: 12px; color: #8b949e; margin-top: 6px; }
+  #list { flex: 1; overflow-y: auto; }
+  .ch { padding: 10px 14px; border-bottom: 1px solid #232730; cursor: pointer; font-size: 14px; display: flex; justify-content: space-between; align-items: center; }
+  .ch:hover { background: #252a34; }
+  .ch.active { background: #1f3a5f; border-left: 4px solid #4da3ff; font-weight: 600; }
+  .tag { font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #2c313c; color: #aab2c0; }
+  #main { flex: 1; display: flex; flex-direction: column; background: #0b0d10; }
+  #topbar { padding: 12px 18px; background: #1a1d24; border-bottom: 1px solid #2c313c; display: flex; justify-content: space-between; align-items: center; }
+  #now { font-size: 15px; font-weight: 600; }
+  #status { font-size: 13px; color: #8b949e; }
+  #player-wrap { flex: 1; display: flex; align-items: center; justify-content: center; padding: 12px; }
+  video { width: 100%; height: 100%; max-height: calc(100vh - 60px); background: #000; border-radius: 6px; }
+</style>
+</head>
+<body>
+
+<div id="sidebar">
+  <div id="header">
+    <h2>Megasat SAT&gt;IP TV</h2>
+    <input type="text" id="search" placeholder="Sender suchen (z.B. ZDF, 3sat, arte)...">
+    <div id="count">Lade channels.m3u8...</div>
+  </div>
+  <div id="list"></div>
+</div>
+
+<div id="main">
+  <div id="topbar">
+    <div id="now">Kein Sender gewählt</div>
+    <div id="status">Bereit</div>
+  </div>
+  <div id="player-wrap">
+    <video id="video" controls autoplay playsinline></video>
+  </div>
+</div>
+
+<script>
+let channels = [];
+let player = null;
+const video = document.getElementById('video');
+const listEl = document.getElementById('list');
+const searchEl = document.getElementById('search');
+const countEl = document.getElementById('count');
+const nowEl = document.getElementById('now');
+const statusEl = document.getElementById('status');
+
+function stopPlayer() {
+  if (player) {
+    try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (e) {}
+    player = null;
+  }
+}
+
+function playChannel(ch, el) {
+  document.querySelectorAll('.ch').forEach(n => n.classList.remove('active'));
+  if (el) el.classList.add('active');
+
+  nowEl.textContent = ch.name;
+  statusEl.textContent = 'Verbinde Stream...';
+  stopPlayer();
+
+  /* Immer auf Port 8080 (minisatip) der aktuellen Box-IP verbinden */
+  let streamUrl = ch.url;
+  try {
+    const u = new URL(ch.url);
+    streamUrl = window.location.protocol + '//' + window.location.hostname + ':8080/' + u.search;
+  } catch (e) {}
+
+  if (!mpegts.getFeatureList().mseLivePlayback) {
+    statusEl.textContent = 'Browser unterstützt MSE Live-Playback nicht.';
+    return;
+  }
+
+  player = mpegts.createPlayer({
+    type: 'mpegts',
+    isLive: true,
+    url: streamUrl
+  }, {
+    enableWorker: false,
+    liveBufferLatencyChasing: true,
+    liveBufferLatencyMaxLatency: 3.0,
+    liveBufferLatencyMinRemain: 0.8
+  });
+
+  player.attachMediaElement(video);
+  player.on(mpegts.Events.ERROR, (errType, errDetail) => {
+    statusEl.textContent = 'Stream-Fehler: ' + errType + ' (' + errDetail + ')';
+  });
+  player.on(mpegts.Events.STATISTICS_INFO, (stats) => {
+    if (stats && stats.speed) {
+      statusEl.textContent = 'Live (' + Math.round(stats.speed) + ' KB/s)';
+    }
+  });
+
+  player.load();
+  video.play().catch(() => {
+    statusEl.textContent = 'Bitte im Video auf Play klicken (Autoplay blockiert)';
+  });
+}
+
+function renderList(filter) {
+  const q = (filter || '').toLowerCase().trim();
+  const filtered = q ? channels.filter(c => c.name.toLowerCase().includes(q)) : channels;
+  countEl.textContent = filtered.length + ' von ' + channels.length + ' Sendern';
+  listEl.innerHTML = '';
+
+  filtered.slice(0, 500).forEach(ch => {
+    const div = document.createElement('div');
+    div.className = 'ch';
+    const satTag = ch.url.includes('src=2') ? '13.0°E' : '19.2°E';
+    div.innerHTML = '<span>' + ch.name.replace(/</g, '&lt;') + '</span><span class="tag">' + satTag + '</span>';
+    div.onclick = () => playChannel(ch, div);
+    listEl.appendChild(div);
+  });
+}
+
+async function loadM3U() {
+  try {
+    const res = await fetch('channels.m3u8');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const text = await res.text();
+    const lines = text.split(/\r?\n/);
+    let curName = null;
+
+    for (const line of lines) {
+      const l = line.trim();
+      if (l.startsWith('#EXTINF:')) {
+        const idx = l.indexOf(',');
+        curName = idx >= 0 ? l.substring(idx + 1).trim() : 'Unbekannt';
+      } else if (l && !l.startsWith('#') && curName) {
+        channels.push({ name: curName, url: l });
+        curName = null;
+      }
+    }
+    renderList('');
+  } catch (e) {
+    countEl.textContent = 'Fehler beim Laden von channels.m3u8: ' + e.message;
+  }
+}
+
+searchEl.addEventListener('input', () => renderList(searchEl.value));
+loadM3U();
+</script>
+</body>
+</html>
+

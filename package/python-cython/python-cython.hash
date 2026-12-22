@@ -1,0 +1,6 @@
+# md5, sha256 from https://pypi.org/pypi/cython/json
+md5  fdfc1460ab46317b6119d2f992086277  cython-3.3.2.tar.gz
+sha256  e789d9fd939b74fb8c572fc2b689e3b14bd141ba95243693a546064c8179a1d3  cython-3.3.2.tar.gz
+# Locally computed sha256 checksums
+sha256  9568a2b155e66ac3e0ba1fd80b52b827b9460e6cf6f233125e7cbca8e206ddc3  LICENSE.txt
+sha256  e1eb1c49a8508e8173dac30157e4a6439a44ad8846194746c424fbc3fc2b95d7  COPYING.txt

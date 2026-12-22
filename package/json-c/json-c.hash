@@ -1,0 +1,4 @@
+# From https://github.com/json-c/json-c/wiki
+sha256  37ad0249902e301bd9052bf712e511fcc6acff4ecaad4b5900aad9ce564e26de  json-c-0.19.tar.gz
+# Locally calculated
+sha256  74c1e6ca5eba76b54d0ad00d4815c8315c1b3bc45ff99de61d103dc92486284c  COPYING

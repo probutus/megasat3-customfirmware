@@ -1,0 +1,5 @@
+# md5, sha256 from https://pypi.org/pypi/cchardet/json
+md5  aa367d1341f2d23eaa90a07dd8c4dac9  cchardet-2.4.1.tar.gz
+sha256  3e3b0b9f11f24b66dc34997035e4d9c570594277e59c878ef004f666b3f45124  cchardet-2.4.1.tar.gz
+# Locally computed sha256 checksums
+sha256  107a29ccdd2d778aa2df5462f85dddfa099059abd22e064e07ec2cc9bafc37cd  COPYING

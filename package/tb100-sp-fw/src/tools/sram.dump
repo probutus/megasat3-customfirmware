@@ -1,0 +1,47 @@
+tux@nas:~/megasat/buildroot$ python3 decode_sram_init.py 
+Header: b'INI\x03' | Decompressor ptr: 0x000033E0
+
+[0x7AB0] DST=0xFFF00000 | memset(0x00, 512 bytes -> 0xFFF001FF)
+[0x7AB8] DST=0xFFF00200 | memset(0x00, 260 bytes -> 0xFFF00303)
+[0x7AC0] DST=0xFFF00304 | LZSS 66 B -> 176 B (0xFFF003B3)
+[0x7B0C] DST=0xFFF003B4 | LZSS 550 B -> 2480 B (0xFFF00D63)
+[0x7D3C] DST=0xFFF00D64 | memset(0x00, 2556 bytes -> 0xFFF0175F)
+[0x7D44] DST=0xFFF04760 | memset(0x00, 4096 bytes -> 0xFFF0575F)
+[0x7D4C] End of INI table.
+
+--- Decoded Command Table at 0xFFF003C4 (13 entries) ---
+Cmd  0: handler=0x00000000, expected_arg=0x0000, reply_len=0x0000
+Cmd  1: handler=0x00002BB4, expected_arg=0x0001, reply_len=0x0034
+Cmd  2: handler=0x00002C14, expected_arg=0x0001, reply_len=0x0048
+Cmd  3: handler=0x00002C80, expected_arg=0x000C, reply_len=0x0008
+Cmd  4: handler=0x00002D08, expected_arg=0x0001, reply_len=0x0004
+Cmd  5: handler=0x00002D80, expected_arg=0x0008, reply_len=0x0008
+Cmd  6: handler=0x00002E28, expected_arg=0x0002, reply_len=0x0004
+Cmd  7: handler=0x00002EA8, expected_arg=0x00FC, reply_len=0x0004
+Cmd  8: handler=0x00002FB0, expected_arg=0x0001, reply_len=0x0004
+Cmd  9: handler=0x00003068, expected_arg=0x0001, reply_len=0x0004
+Cmd 10: handler=0x00003100, expected_arg=0x0004, reply_len=0x0008
+Cmd 11: handler=0x00003194, expected_arg=0x0008, reply_len=0x0004
+Cmd 12: handler=0x00002F28, expected_arg=0x00FC, reply_len=0x0100
+
+--- Hexdump of Initialized Data (0xFFF00304 - 0xFFF00430) ---
+0xFFF00304: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |................|
+0xFFF00314: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |................|
+0xFFF00324: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |................|
+0xFFF00334: 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00  |................|
+0xFFF00344: 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00  |................|
+0xFFF00354: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |................|
+0xFFF00364: 01 00 00 00 00 00 00 00 6f 87 00 00 80 87 00 00  |........o.......|
+0xFFF00374: 32 00 00 00 00 04 00 00 f0 54 00 00 00 00 00 00  |2........T......|
+0xFFF00384: 00 00 00 00 00 00 80 7f 00 00 c0 ff ac 89 00 00  |................|
+0xFFF00394: b0 89 00 00 b8 89 00 00 00 00 00 00 00 00 00 00  |................|
+0xFFF003A4: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |................|
+0xFFF003B4: 01 00 00 00 78 7d 00 00 84 7d 00 00 90 7d 00 00  |....x}...}...}..|
+0xFFF003C4: 00 00 00 00 00 00 00 00 b4 2b 00 00 01 00 34 00  |.........+....4.|
+0xFFF003D4: 14 2c 00 00 01 00 48 00 80 2c 00 00 0c 00 08 00  |.,....H..,......|
+0xFFF003E4: 08 2d 00 00 01 00 04 00 80 2d 00 00 08 00 08 00  |.-.......-......|
+0xFFF003F4: 28 2e 00 00 02 00 04 00 a8 2e 00 00 fc 00 04 00  |(...............|
+0xFFF00404: b0 2f 00 00 01 00 04 00 68 30 00 00 01 00 04 00  |./......h0......|
+0xFFF00414: 00 31 00 00 04 00 08 00 94 31 00 00 08 00 04 00  |.1.......1......|
+0xFFF00424: 28 2f 00 00 fc 00 00 01 08 00 00 00 10 00 00 00  |(/..............|
+
