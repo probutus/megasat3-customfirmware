@@ -6,12 +6,17 @@ This firmware replaces the proprietary vendor stack with up-to-date open-source 
 
 Features
 
-• Up-to-Date SAT>IP Server (minisatip): Supports DVB-S and DVB-S2 (QPSK / 8PSK), DiSEqC 1.0 (up to 4 satellite positions), Mini-DiSEqC / Tone-Burst, Quad, Quattro, and Unicable I (EN 50494) & Unicable II / JESS (EN 50607).
+• Up-to-Date SAT>IP Server (minisatip): Supports DVB-S and DVB-S2 (QPSK / 8PSK),  Mini-DiSEqC / Tone-Burst, Quad, Quattro, • Note: DiSEqC 1.0,Unicable I (EN 50494) & Unicable II / JESS (EN 50607) are NOT supported as the circuity on the megasat board is missing (Link between Allegro and mxl5xx chip for diseqc commands)
 • Native Linux DVB Kernel Driver: Direct kernel-space integration of the Abilis TB100 hardware LPU (tb100_adapter.ko, tb100_hydra.ko, mxl584.ko) into dvr0 without userspace overhead.
+• The backend kernel modules (LPU, stream processor, mdscr) and the kernel itself are kept in its binary form as no souces are available
+• The kernel modules create_fe, tb100_adapter have been rewritten to be compatible to standard Linux dvbapi. The opensource mxl5xx driver has been adapted to work with onboard Allegro voltage controller
+* Mxl5xx uses the updated and published firmware available from linuxtv (version A)
 • Built-in WebTV (tv.html): Browser-based live streaming (mpegts.js) directly on port 8080 with no external player required.
 • Automated Channel Scanner (tb100_scan): Fast on-device NIT/PAT/SDT/PMT scanner generating clean .m3u8 playlists.
 • Admin Web Interface (Port 80): Configure LNB/Unicable modes, network settings (DHCP / static IP), channel scans, and dual-boot firmware updates.
 • Safe A/B Dual-Boot System (tb100-fwtool): Flash new uImage builds directly via the web interface while keeping the stock firmware partition intact as a factory fallback.
+• Safe A/B Dual-Boot System (tb100-fwtool): Flash new uImage builds directly via the web interface while keeping the stock firmware partition intact as a factory fallback.
+• ssh console available (root password: megasat)
 
 Hardware Overview
 
