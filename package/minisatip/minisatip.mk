@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-MINISATIP_VERSION = master
+MINISATIP_VERSION = v2.0.215
 MINISATIP_SITE = $(call github,catalinii,minisatip,$(MINISATIP_VERSION))
 MINISATIP_LICENSE = GPL-2.0
 MINISATIP_LICENSE_FILES = COPYING
