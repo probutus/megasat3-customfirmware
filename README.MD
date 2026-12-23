@@ -63,11 +63,16 @@ Development & Recovery: Booting via ethboot (Without Flashing)
 
 For risk-free testing of new kernel or rootfs builds, the Abilis TB100 bootloader supports loading a uImage directly into RAM over Ethernet (ethboot) without modifying internal flash:
 1. Connect to the serial console (UART, 115200 8N1) or enter the bootloader recovery mode on power-up.
-2. Run the ethboot utility on your development host / NAS with the target uImage and network interface:sh
-sudo ./ethboot -i eth0 output/images/uImage
-Verwende Code mit Vorsicht.
-3. Power on (or reset) the SAT>IP server. The bootloader detects the ethboot host, downloads the uImage directly into RAM, and boots it.
-4. Power-cycling the device afterwards returns it cleanly to the firmware stored in internal flash.
+2. Run the simple_tftp.py (in host-tools folder) utility on your development host / NAS with the target uImage and network interface:sh
+sudo python3 simple_tftp.py output/images/uImage
+
+3. Power on (or reset) the SAT>IP server. Interrupt uboot by pressing any key
+4. do "setenv serverip <ip address of your system running simple_tftp.py>"
+5. do "setenv ipaddr <ip of the megasat box>"
+6. do "run ethboot"
+7  The bootloader detects the ethboot host, downloads the uImage directly into RAM, and boots it.
+8. Power-cycling the device afterwards returns it cleanly to the firmware stored in internal flash.
+9. Root passowrd is "megasat"
 
 Building from Source (Buildroot)
 
@@ -78,7 +83,6 @@ sh
 sudo apt-get update
 sudo apt-get install -y build-essential git bc bison flex libssl-dev \
   libncurses-dev unzip rsync wget cpio python3 u-boot-tools
-Verwende Code mit Vorsicht.
 
 Build Steps
 
@@ -95,13 +99,12 @@ Rebuilding Individual Project Packages
 
 • Kernel Modules (tb100_adapter, tb100_hydra, mxl584):sh
 make tb100-modules-rsync && make tb100-modules-rebuild && make
-Verwende Code mit Vorsicht.
+
 • System Tools (tb100_scan, tb100-fwtool):sh
 make tb100-tools-rsync && make tb100-tools-rebuild && make
-Verwende Code mit Vorsicht.
+
 • Web Interface (index.cgi, scan.cgi, tv.html):sh
 make tb100-webif-rsync && make tb100-webif-rebuild && make
-Verwende Code mit Vorsicht.
 
 Repository Structure
 
