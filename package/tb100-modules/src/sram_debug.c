@@ -7,6 +7,7 @@
 #include <linux/uaccess.h>
 #include <linux/firmware.h>
 #include <linux/delay.h>
+#include <linux/platform_device.h>
 
 #define DEVICE_NAME         "arc_debug"
 
@@ -14,12 +15,16 @@
 #define DEBUG_PHYS          0xFFF02000UL
 #define DEBUG_SIZE          0x800UL
 
+#define EVENT_RING_PHYS     0xFFF00200UL
+#define EVENT_RING_SIZE     0x100UL
+
 #define IRAM_PHYS           0x000F0000UL
 #define IRAM_SIZE           0x10000UL
 
 #define RESET_PHYS          0xFF10600CUL
 
 static void __iomem *debug_virt;
+static void __iomem *event_virt;
 static void __iomem *iram_virt;
 static void __iomem *reset_reg;
 
@@ -61,14 +66,12 @@ static int load_ihex_to_iram(const struct firmware *fw)
     pr_info("arc_debug: parsing %zu bytes of IHEX\n", size);
 
     while (i < size) {
-        /* Suche nach ':' */
         while (i < size && data[i] != ':')
             i++;
         if (i >= size)
             break;
-        i++; /* ':' überspringen */
+        i++;
 
-        /* Mindestens 8 Zeichen für LLAAAATT */
         if (i + 8 > size)
             break;
 
@@ -83,7 +86,7 @@ static int load_ihex_to_iram(const struct firmware *fw)
         }
         i += 8;
 
-        if (type == 0x00) {                 /* Data Record */
+        if (type == 0x00) {
             uint32_t off = upper + addr;
             unsigned int j;
             if (off + rec_len <= IRAM_SIZE && i + rec_len * 2 <= size) {
@@ -99,7 +102,7 @@ static int load_ihex_to_iram(const struct firmware *fw)
             } else {
                 i += rec_len * 2;
             }
-        } else if (type == 0x04 && i + 4 <= size) { /* Extended Linear Address */
+        } else if (type == 0x04 && i + 4 <= size) {
             char seg_str[5];
             unsigned int seg;
             memcpy(seg_str, &data[i], 4);
@@ -107,14 +110,12 @@ static int load_ihex_to_iram(const struct firmware *fw)
             if (sscanf(seg_str, "%04x", &seg) == 1)
                 upper = (uint32_t)seg << 16;
             i += 4;
-        } else if (type == 0x01) {          /* EOF */
+        } else if (type == 0x01) {
             break;
         } else {
-            /* Unbekannter Typ – überspringen */
             i += rec_len * 2;
         }
 
-        /* Rest der Zeile (Checksum + Zeilenumbruch) überspringen */
         while (i < size && data[i] != '\n' && data[i] != '\r' && data[i] != ':')
             i++;
     }
@@ -153,6 +154,60 @@ static const struct file_operations debug_fops = {
     .write = debug_write,
 };
 
+/* Dump the fixed event ring and try to find original SP private data */
+static void dump_event_and_sp(void)
+{
+    u32 rd, wr;
+    int i;
+
+    if (!event_virt)
+        return;
+
+    rd = readw(event_virt + 0);
+    wr = readw(event_virt + 2);
+    pr_info("arc_debug: event ring @ 0x%lx  RD=%u WR=%u\n",
+            EVENT_RING_PHYS, rd, wr);
+
+    pr_info("arc_debug: event data (first 32 bytes):");
+    for (i = 0; i < 32; i += 8) {
+        pr_info("  %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                readb(event_virt + 4 + i),
+                readb(event_virt + 4 + i + 1),
+                readb(event_virt + 4 + i + 2),
+                readb(event_virt + 4 + i + 3),
+                readb(event_virt + 4 + i + 4),
+                readb(event_virt + 4 + i + 5),
+                readb(event_virt + 4 + i + 6),
+                readb(event_virt + 4 + i + 7));
+    }
+
+    /* Try to locate the original SP platform device and dump drvdata */
+    {
+        struct device *dev;
+        struct platform_device *pdev;
+        void *drvdata;
+
+        dev = bus_find_device_by_name(&platform_bus_type, NULL,
+                                      "fff00000.tb10x-stream-proc");
+        if (dev) {
+            pdev = to_platform_device(dev);
+            drvdata = dev_get_drvdata(&pdev->dev);
+            pr_info("arc_debug: original SP drvdata = %p\n", drvdata);
+            if (drvdata) {
+                u32 *p = drvdata;
+                pr_info("arc_debug: drvdata first words: %08x %08x %08x %08x\n",
+                        p[0], p[1], p[2], p[3]);
+                /* Offset 0 is often the event ring pointer */
+                pr_info("arc_debug: possible event ring pointer = %p\n",
+                        (void *)p[0]);
+            }
+            put_device(dev);
+        } else {
+            pr_info("arc_debug: original SP device not found\n");
+        }
+    }
+}
+
 static int __init debug_init(void)
 {
     int ret;
@@ -169,12 +224,21 @@ static int __init debug_init(void)
     pr_info("arc_debug: debug ring mapped at 0x%lx (%lu bytes)\n",
             DEBUG_PHYS, (unsigned long)DEBUG_SIZE);
 
+    /* Event-Ring mappen */
+    event_virt = ioremap(EVENT_RING_PHYS, EVENT_RING_SIZE);
+    if (event_virt)
+        pr_info("arc_debug: event ring mapped at 0x%lx\n", EVENT_RING_PHYS);
+    else
+        pr_warn("arc_debug: failed to map event ring\n");
+
     /* Aktuellen Ring-Status ausgeben */
     {
         uint32_t magic = readl(debug_virt + 4);
         uint32_t head  = readl(debug_virt);
         pr_info("arc_debug: current ring magic=0x%08x head=%u\n", magic, head);
     }
+
+    dump_event_and_sp();
 
     /* Optional: Firmware laden */
     if (fw_name && *fw_name) {
@@ -189,7 +253,6 @@ static int __init debug_init(void)
         }
         pr_info("arc_debug: IRAM and reset register mapped\n");
 
-        /* ARC im Reset halten */
         pr_info("arc_debug: holding ARC600 in reset\n");
         writel(0, reset_reg);
         msleep(10);
@@ -209,7 +272,6 @@ static int __init debug_init(void)
             goto err_unmap;
         }
 
-        /* Reset freigeben */
         pr_info("arc_debug: releasing ARC600 from reset\n");
         writel(1, reset_reg);
         msleep(50);
@@ -250,6 +312,8 @@ err_unreg:
 err_unmap:
     if (debug_virt)
         iounmap(debug_virt);
+    if (event_virt)
+        iounmap(event_virt);
     if (iram_virt)
         iounmap(iram_virt);
     if (reset_reg)
@@ -264,6 +328,7 @@ static void __exit debug_exit(void)
     cdev_del(&debug_cdev);
     unregister_chrdev_region(dev_num, 1);
     if (debug_virt) iounmap(debug_virt);
+    if (event_virt) iounmap(event_virt);
     if (iram_virt)  iounmap(iram_virt);
     if (reset_reg)  iounmap(reset_reg);
 }
@@ -272,5 +337,5 @@ module_init(debug_init);
 module_exit(debug_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("ARC debug ring + optional firmware loader");
+MODULE_DESCRIPTION("ARC debug ring + event ring dump + optional firmware loader");
 MODULE_PARM_DESC(fw_name, "Firmware file to load into IRAM (optional)");
