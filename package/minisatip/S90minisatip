@@ -56,6 +56,7 @@ apply_lnb_and_start() {
 #  LD_PRELOAD=/usr/lib/libtb100_dvb_shim.so /usr/bin/minisatip \
   /usr/bin/minisatip \
     -R /usr/share/minisatip/html \
+    -o 127.0.0.1:9000 -9 \
     -b 3760000:8000000 \
     --delsys 0:dvbs2,1:dvbs2,2:dvbs2,3:dvbs2,4:dvbs2,5:dvbs2,6:dvbs2,7:dvbs2 \
     --adapter-timeout *:0 \

@@ -467,6 +467,7 @@ menu "Firmware"
         source "package/tb100-tools/Config.in"
 	source "package/tb100-webif/Config.in"
 	source "package/tb100-sp-fw/Config.in"
+        source "package/oscam/Config.in"
 
 
 endmenu

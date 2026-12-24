@@ -1,6 +1,8 @@
 obj-m += create_fe.o
 obj-m += tb100_adapter.o
 obj-m += mxl584.o
+obj-m += tb100_sp.o
+obj-m += tb100_lpu2.o
 obj-m += dump_mxl.o
 obj-m += sram_debug.o
 
