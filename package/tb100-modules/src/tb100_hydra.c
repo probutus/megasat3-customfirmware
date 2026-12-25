@@ -485,6 +485,12 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 			return ret;
 		}
 
+		/* Mode 3 = Single: DiSEqC komplett ignorieren */
+		if (mode == 3) {
+			priv->has_diseqc_cmd = false;
+			pr_info("tb100_diseqc: mode=3, DiSEqC ignored (single LNB)\n");
+		}
+
 		/* Mode 2 = Mini-DiSEqC: Master-Commands unterdruecken.
 		 * Auf dieser Hardware kommt der echte DiSEqC-Pfad vom MxL zum Allegro
 		 * nicht an – nur der Tone-Burst funktioniert.
