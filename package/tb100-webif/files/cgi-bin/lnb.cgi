@@ -1,45 +1,251 @@
 #!/bin/sh
+# Defaults laden
+LNB_MODE="single"
+DEFAULT_TUNER=0
+ACTIVE_PORTS=0
+VOLTAGE_BOOST=1
+RF1_ROLE="HL"; RF1_SAT="A"
+RF2_ROLE="VL"; RF2_SAT="A"
+RF3_ROLE="HH"; RF3_SAT="A"
+RF4_ROLE="VH"; RF4_SAT="A"
+SAT_A="19.2E"
+SAT_B="13.0E"
+[ -f /data/lnb.conf ] && . /data/lnb.conf
+
+# POST?
+if [ "${REQUEST_METHOD:-GET}" = "POST" ] && [ -n "$CONTENT_LENGTH" ] && [ "$CONTENT_LENGTH" -gt 0 ]; then
+  POST_DATA=$(dd bs=1 count="$CONTENT_LENGTH" 2>/dev/null)
+
+  get() { echo "$POST_DATA" | tr '&' '\n' | sed -n "s/^$1=//p"; }
+
+  LNB_MODE=$(get lnb_mode)
+  DEFAULT_TUNER=$(get default_tuner)
+  ACTIVE_PORTS=$(get active_ports)
+  VOLTAGE_BOOST=$(get voltage_boost)
+  RF1_ROLE=$(get rf1_role); RF1_SAT=$(get rf1_sat)
+  RF2_ROLE=$(get rf2_role); RF2_SAT=$(get rf2_sat)
+  RF3_ROLE=$(get rf3_role); RF3_SAT=$(get rf3_sat)
+  RF4_ROLE=$(get rf4_role); RF4_SAT=$(get rf4_sat)
+  SAT_A=$(get sat_a)
+  SAT_B=$(get sat_b)
+
+  # Checkboxen → Bitmaske (sport* für Single, port* für Mini)
+  AP=0
+  if echo "$POST_DATA" | grep -q 'sport[0-3]='; then
+    echo "$POST_DATA" | grep -q 'sport0=on' && AP=$((AP|1))
+    echo "$POST_DATA" | grep -q 'sport1=on' && AP=$((AP|2))
+    echo "$POST_DATA" | grep -q 'sport2=on' && AP=$((AP|4))
+    echo "$POST_DATA" | grep -q 'sport3=on' && AP=$((AP|8))
+    ACTIVE_PORTS=$AP
+  elif echo "$POST_DATA" | grep -q 'port[0-3]='; then
+    echo "$POST_DATA" | grep -q 'port0=on' && AP=$((AP|1))
+    echo "$POST_DATA" | grep -q 'port1=on' && AP=$((AP|2))
+    echo "$POST_DATA" | grep -q 'port2=on' && AP=$((AP|4))
+    echo "$POST_DATA" | grep -q 'port3=on' && AP=$((AP|8))
+    ACTIVE_PORTS=$AP
+  fi
+
+  case "$LNB_MODE" in
+    minidiseqc|quattro|quad|single) ;;
+    *) LNB_MODE="single" ;;
+  esac
+  DEFAULT_TUNER=${DEFAULT_TUNER:-0}
+  ACTIVE_PORTS=${ACTIVE_PORTS:-0}
+  VOLTAGE_BOOST=${VOLTAGE_BOOST:-1}
+  RF1_ROLE=${RF1_ROLE:-HL}; RF1_SAT=${RF1_SAT:-A}
+  RF2_ROLE=${RF2_ROLE:-VL}; RF2_SAT=${RF2_SAT:-A}
+  RF3_ROLE=${RF3_ROLE:-HH}; RF3_SAT=${RF3_SAT:-A}
+  RF4_ROLE=${RF4_ROLE:-VH}; RF4_SAT=${RF4_SAT:-A}
+  SAT_A=${SAT_A:-19.2E}
+  SAT_B=${SAT_B:-13.0E}
+
+  mkdir -p /data
+  cat > /data/lnb.conf << CONF
+LNB_MODE="$LNB_MODE"
+DEFAULT_TUNER=$DEFAULT_TUNER
+ACTIVE_PORTS=$ACTIVE_PORTS
+VOLTAGE_BOOST=$VOLTAGE_BOOST
+RF1_ROLE="$RF1_ROLE"
+RF1_SAT="$RF1_SAT"
+RF2_ROLE="$RF2_ROLE"
+RF2_SAT="$RF2_SAT"
+RF3_ROLE="$RF3_ROLE"
+RF3_SAT="$RF3_SAT"
+RF4_ROLE="$RF4_ROLE"
+RF4_SAT="$RF4_SAT"
+SAT_A="$SAT_A"
+SAT_B="$SAT_B"
+CONF
+  sync
+
+  # Redirect back to form (Post-Redirect-Get)
+  echo "Status: 302 Found"
+  echo "Location: /cgi-bin/lnb.cgi?saved=1"
+  echo ""
+  # Restart in background
+  ( sleep 1; /etc/init.d/S90minisatip restart >/dev/null 2>&1 ) &
+  exit 0
+
+fi
+
+# ---------- GET: Formular ----------
 echo "Content-type: text/html; charset=utf-8"
 echo ""
 
-POST_DATA=$(dd bs=1 count="${CONTENT_LENGTH:-0}" 2>/dev/null)
-LNB_MODE=$(echo "$POST_DATA" | tr '&' '\n' | sed -n 's/^lnb_mode=//p')
+sel() { [ "$1" = "$2" ] && echo "selected"; }
+chk() { local bit=$1; [ $((ACTIVE_PORTS & bit)) -ne 0 ] && echo "checked"; }
 
-case "$LNB_MODE" in
-  minidiseqc|quattro|quad) ;;
-  *) LNB_MODE="quad" ;;
-esac
-
-mkdir -p /data
-cat << CONF > /data/lnb.conf
-LNB_MODE="$LNB_MODE"
-CONF
-sync
-
-cat << HTML
+cat << 'HTMLHEAD'
 <!DOCTYPE html>
 <html lang="de">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="refresh" content="2;url=/cgi-bin/index.cgi">
-<title>LNB gespeichert</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LNB / Tuner</title>
 <style>
-  body { font-family: sans-serif; background: #0f172a; color: #f1f5f9; padding: 2rem; }
-  .card { max-width: 600px; margin: 0 auto; background: #1e293b; border: 1px solid #334155; padding: 1.5rem; border-radius: 10px; }
-  h2 { color: #38bdf8; margin-top: 0; }
+:root{--bg:#0f172a;--card:#1e293b;--border:#334155;--text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8;--input:#0f172a}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);padding:2rem}
+.card{max-width:720px;margin:0 auto;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:1.5rem 1.8rem}
+h2,h3{color:var(--accent);margin-top:0}
+label{display:block;margin:0.85rem 0 0.25rem;font-size:0.88rem;color:var(--muted)}
+select,input[type=number]{width:100%;padding:0.5rem 0.65rem;background:var(--input);border:1px solid var(--border);border-radius:6px;color:var(--text)}
+.row{display:flex;gap:0.8rem;flex-wrap:wrap}
+.row>*{flex:1;min-width:140px}
+button{margin-top:1.4rem;padding:0.7rem 1.4rem;background:var(--accent);color:#0f172a;border:0;border-radius:6px;font-weight:700;cursor:pointer}
+.hint{font-size:0.78rem;color:var(--muted);margin-top:0.2rem}
+.ports label{display:flex;align-items:center;gap:0.5rem;margin:0.4rem 0;font-size:0.95rem;color:var(--text)}
+.section{display:none;margin-top:1.2rem}
 </style>
 </head>
 <body>
 <div class="card">
-  <h2>LNB-Konfiguration gespeichert</h2>
-  <p>Aktiver Modus: <b>$LNB_MODE</b></p>
-  <p>Starte <code>minisatip</code> neu und kehre zur&uuml;ck...</p>
+<h2>LNB / Tuner Konfiguration</h2>
+<div id="saved-banner" style="background:#166534;color:#fff;padding:0.6rem 1rem;border-radius:8px;margin-bottom:1rem;display:none">
+  Konfiguration gespeichert. minisatip wird neu gestartet.
 </div>
-</body>
-</html>
+<script>
+if (location.search.indexOf("saved=1") >= 0) {
+  var b = document.getElementById("saved-banner");
+  if (b) b.style.display = "block";
+}
+</script>
+<form method="POST" action="/cgi-bin/lnb.cgi" id="f">
+HTMLHEAD
+
+# Mode select (always visible)
+cat << HTML
+<label>Modus</label>
+<select name="lnb_mode" id="mode" onchange="showSection()">
+  <option value="single" $(sel "$LNB_MODE" single)>Single / Universal</option>
+  <option value="minidiseqc" $(sel "$LNB_MODE" minidiseqc)>Mini-DiSEqC</option>
+  <option value="quattro" $(sel "$LNB_MODE" quattro)>Quattro</option>
+</select>
+
+<label>Voltage Boost (+1 V)</label>
+<select name="voltage_boost">
+  <option value="1" $(sel "$VOLTAGE_BOOST" 1)>An</option>
+  <option value="0" $(sel "$VOLTAGE_BOOST" 0)>Aus</option>
+</select>
+
+<!-- SINGLE -->
+<div id="sec-single" class="section">
+  <h3>Ports (Single / Universal)</h3>
+  <label>Default-Tuner</label>
+  <select name="default_tuner">
+    <option value="0" $(sel "$DEFAULT_TUNER" 0)>RFIN4 (Tuner 0)</option>
+    <option value="1" $(sel "$DEFAULT_TUNER" 1)>RFIN3 (Tuner 1)</option>
+    <option value="2" $(sel "$DEFAULT_TUNER" 2)>RFIN2 (Tuner 2)</option>
+    <option value="3" $(sel "$DEFAULT_TUNER" 3)>RFIN1 (Tuner 3)</option>
+  </select>
+  <label style="margin-top:1rem">Belegte Kanäle</label>
+  <div class="ports">
+    <label><input type="checkbox" name="sport0" $(chk 1)> RFIN4 (Tuner 0)</label>
+    <label><input type="checkbox" name="sport1" $(chk 2)> RFIN3 (Tuner 1)</label>
+    <label><input type="checkbox" name="sport2" $(chk 4)> RFIN2 (Tuner 2)</label>
+    <label><input type="checkbox" name="sport3" $(chk 8)> RFIN1 (Tuner 3)</label>
+  </div>
+  <div class="hint">Keine Auswahl = nur Default-Tuner</div>
+</div>
+
+<!-- MINI-DISEQC -->
+<div id="sec-mini" class="section">
+  <h3>Mini-DiSEqC</h3>
+  <div class="row">
+    <div>
+      <label>Sat A</label>
+      <select name="sat_a">
+        <option value="19.2E" $(sel "$SAT_A" 19.2E)>Astra 19.2°E</option>
+        <option value="13.0E" $(sel "$SAT_A" 13.0E)>Hotbird 13.0°E</option>
+        <option value="28.2E" $(sel "$SAT_A" 28.2E)>Astra 28.2°E</option>
+        <option value="23.5E" $(sel "$SAT_A" 23.5E)>Astra 23.5°E</option>
+      </select>
+    </div>
+    <div>
+      <label>Sat B</label>
+      <select name="sat_b">
+        <option value="13.0E" $(sel "$SAT_B" 13.0E)>Hotbird 13.0°E</option>
+        <option value="19.2E" $(sel "$SAT_B" 19.2E)>Astra 19.2°E</option>
+        <option value="28.2E" $(sel "$SAT_B" 28.2E)>Astra 28.2°E</option>
+        <option value="9.0E" $(sel "$SAT_B" 9.0E)>Eutelsat 9°E</option>
+      </select>
+    </div>
+  </div>
+  <label style="margin-top:1rem">Belegte Kanäle</label>
+  <div class="ports">
+    <label><input type="checkbox" name="port0" $(chk 1)> RFIN4 (Tuner 0)</label>
+    <label><input type="checkbox" name="port1" $(chk 2)> RFIN3 (Tuner 1)</label>
+    <label><input type="checkbox" name="port2" $(chk 4)> RFIN2 (Tuner 2)</label>
+    <label><input type="checkbox" name="port3" $(chk 8)> RFIN1 (Tuner 3)</label>
+  </div>
+</div>
+
+<!-- QUATTRO -->
+<div id="sec-quattro" class="section">
+  <h3>Quattro-Bänder</h3>
 HTML
 
-(
-  sleep 1
-  /etc/init.d/S90minisatip restart
-) >/dev/null 2>&1 &
+for i in 1 2 3 4; do
+  eval role=\$RF${i}_ROLE
+  eval sat=\$RF${i}_SAT
+  cat << HTML
+  <div class="row">
+    <div>
+      <label>RF$i Rolle</label>
+      <select name="rf${i}_role">
+        <option value="HH" $(sel "$role" HH)>HH</option>
+        <option value="VH" $(sel "$role" VH)>VH</option>
+        <option value="HL" $(sel "$role" HL)>HL</option>
+        <option value="VL" $(sel "$role" VL)>VL</option>
+        <option value="none" $(sel "$role" none)>none</option>
+      </select>
+    </div>
+    <div>
+      <label>RF$i Sat</label>
+      <select name="rf${i}_sat">
+        <option value="A" $(sel "$sat" A)>Sat A</option>
+        <option value="B" $(sel "$sat" B)>Sat B</option>
+      </select>
+    </div>
+  </div>
+HTML
+done
+
+cat << 'HTMLFOOT'
+</div>
+
+<button type="submit">Speichern & minisatip neu starten</button>
+</form>
+<p style="margin-top:1.2rem"><a href="/cgi-bin/index.cgi" style="color:var(--accent)">← Zurück</a></p>
+</div>
+
+<script>
+function showSection() {
+  var m = document.getElementById('mode').value;
+  document.getElementById('sec-single').style.display   = (m === 'single')     ? 'block' : 'none';
+  document.getElementById('sec-mini').style.display     = (m === 'minidiseqc') ? 'block' : 'none';
+  document.getElementById('sec-quattro').style.display  = (m === 'quattro')    ? 'block' : 'none';
+}
+showSection();
+</script>
+</body></html>
+HTMLFOOT

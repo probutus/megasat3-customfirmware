@@ -24,4 +24,9 @@ define TB100_MODULES_INSTALL_TARGET_CMDS
 		$(TARGET_DIR)/lib/modules/3.10.56/extra
 endef
 
+define TB100_MODULES_INSTALL_INIT_SYSV
+        $(INSTALL) -D -m 0755 $(TB100_MODULES_PKGDIR)/S10tb100modules \
+                $(TARGET_DIR)/etc/init.d/S10tb100modules
+endef
+
 $(eval $(generic-package))

@@ -1,0 +1,44 @@
+#!/bin/sh
+#
+# S10tb100modules - Load TB100 modules early (before S90minisatip)
+#
+
+start() {
+    echo "Loading TB100 DVB kernel modules..."
+    modprobe tb100_mdscr
+    modprobe tb100_adapter
+    modprobe tb100_otp
+    sleep 1
+    mdev -s
+
+    echo "Renaming sec0 nodes to lpu0..."
+    for d in /dev/dvb/adapter*; do
+        [ -e "$d/sec0" ] && mv "$d/sec0" "$d/lpu0"
+    done
+
+    echo "Setting multicast route for SSDP/UPnP..."
+    route add -net 224.0.0.0 netmask 240.0.0.0 dev eth0 2>/dev/null
+
+    echo "Setting status LED to green..."
+    [ -f /sys/class/leds/ledred_status/brightness ] && echo 0 > /sys/class/leds/ledred_status/brightness
+    [ -f /sys/class/leds/ledgreen_status/brightness ] && echo 255 > /sys/class/leds/ledgreen_status/brightness
+
+    # Defaults (werden von S90minisatip überschrieben)
+    if [ -d /sys/lnb_conf ]; then
+        echo 3 > /sys/lnb_conf/mode 2>/dev/null
+        echo 0 > /sys/lnb_conf/voltage_boost 2>/dev/null
+    fi
+}
+
+stop() {
+    echo "Unloading TB100 modules..."
+    # Module werden von S90 nicht entladen; hier optional
+    :
+}
+
+case "$1" in
+    start)   start ;;
+    stop)    stop ;;
+    restart) stop; start ;;
+    *)       echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

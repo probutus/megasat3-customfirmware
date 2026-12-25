@@ -75,6 +75,8 @@ struct lnb_conf_state {
 	u32 rfin[4];        /* Zuordnung / Band-Maske für Tuner 0..3 */
 	u32 diseqc_only;
 	u32 voltage_boost;
+	u32 default_tuner;
+	u32 active_ports;
 };
 
 #define MAX_HYDRA_DEVS 4
@@ -303,6 +305,10 @@ static ssize_t lnb_sysfs_show(struct kobject *kobj, struct attribute *attr, char
 		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->diseqc_only);
 	case 6:
 		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->voltage_boost);
+	case 7:
+		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->default_tuner);
+	case 8:
+		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->active_ports);
 	default:
 		return -EINVAL;
 	}
@@ -336,6 +342,12 @@ static ssize_t lnb_sysfs_store(struct kobject *kobj, struct attribute *attr,
 	case 6:
 		lc->voltage_boost = val ? 1 : 0;
 		break;
+	case 7:
+		lc->default_tuner = val & 3;
+		break;
+	case 8:
+		lc->active_ports = val & 0xf;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -354,6 +366,8 @@ static struct lnb_sysfs_attr attr_rfin2 = { .attr = { .name = "rfin2", .mode = 0
 static struct lnb_sysfs_attr attr_rfin3 = { .attr = { .name = "rfin3", .mode = 0644 }, .id = 4 };
 static struct lnb_sysfs_attr attr_diseqc = { .attr = { .name = "diseqc_only", .mode = 0644 }, .id = 5 };
 static struct lnb_sysfs_attr attr_boost = { .attr = { .name = "voltage_boost", .mode = 0644 }, .id = 6 };
+static struct lnb_sysfs_attr attr_default = { .attr = { .name = "default_tuner", .mode = 0644 }, .id = 7 };
+static struct lnb_sysfs_attr attr_active = { .attr = { .name = "active_ports", .mode = 0644 }, .id = 8 };
 
 static struct attribute *lnb_default_attrs[] = {
 	&attr_mode.attr,
@@ -363,6 +377,8 @@ static struct attribute *lnb_default_attrs[] = {
 	&attr_rfin3.attr,
 	&attr_diseqc.attr,
 	&attr_boost.attr,
+	&attr_default.attr,
+	&attr_active.attr,
 	NULL,
 };
 
@@ -831,6 +847,8 @@ int hydra_device_register(struct i2c_adapter *adap, u8 addr, struct hydra_dev_cf
 	hdev->lnb_conf.rfin[3] = 3;
 	hdev->lnb_conf.diseqc_only = 0;
 	hdev->lnb_conf.voltage_boost = 0;
+	hdev->lnb_conf.default_tuner = 0;
+	hdev->lnb_conf.active_ports = 0;
 
 	/* Chip-Version auslesen (1 = A1, 2 = B0) */
 	if (mxl5xx_get_chipversion(adap, addr, &chipver) == 0)

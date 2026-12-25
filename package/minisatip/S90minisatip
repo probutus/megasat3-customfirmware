@@ -1,104 +1,132 @@
 #!/bin/sh
+#
+# S90minisatip - Start minisatip with TB100 LNB configuration
+# Module loading is done by S10tb100modules
+#
 
-wait_net() {
-  for w in 1 2 3 4 5; do
-    ip addr show eth0 | grep -q "inet " && break
-    sleep 1
-  done
+LNB_CONF="/data/lnb.conf"
+SYSFS="/sys/lnb_conf"
+
+# Defaults
+LNB_MODE="single"
+DEFAULT_TUNER=0
+ACTIVE_PORTS=0
+VOLTAGE_BOOST=0
+RF1_ROLE="HL"; RF1_SAT="A"
+RF2_ROLE="VL"; RF2_SAT="A"
+RF3_ROLE="HH"; RF3_SAT="A"
+RF4_ROLE="VH"; RF4_SAT="A"
+SAT_A="19.2E"
+SAT_B="13.0E"
+
+[ -f "$LNB_CONF" ] && . "$LNB_CONF"
+
+role_to_bit() {
+    case "$1" in
+        HH) echo 0 ;;
+        VH) echo 1 ;;
+        HL) echo 2 ;;
+        VL) echo 3 ;;
+        *)  echo "" ;;
+    esac
 }
 
-apply_lnb_and_start() {
-  LNB_MODE="quad"
-  SINGLE="0"
-  MINISATIP_EXTRA=""
-  [ -f /data/lnb.conf ] && . /data/lnb.conf
+apply_sysfs() {
+    [ -d "$SYSFS" ] || return 0
 
-  # Standard-Ebenen-Mapping für rfin0..3 (relevant im mode=0 Quattro)
-  [ -e /sys/lnb_conf/rfin0 ] && echo 3 > /sys/lnb_conf/rfin0
-  [ -e /sys/lnb_conf/rfin1 ] && echo 1 > /sys/lnb_conf/rfin1
-  [ -e /sys/lnb_conf/rfin2 ] && echo 0 > /sys/lnb_conf/rfin2
-  [ -e /sys/lnb_conf/rfin3 ] && echo 2 > /sys/lnb_conf/rfin3
+    case "$LNB_MODE" in
+        quattro)
+            echo 0 > "$SYSFS/mode"
+            set_rfin() {
+                local sysfs="$1" role="$2" sat="$3"
+                local bit
+                bit=$(role_to_bit "$role")
+                [ -z "$bit" ] && return
+                [ "$sat" = "B" ] && bit=$((bit + 16))
+                echo "$bit" > "$sysfs" 2>/dev/null
+            }
+            set_rfin "$SYSFS/rfin3" "$RF1_ROLE" "$RF1_SAT"
+            set_rfin "$SYSFS/rfin2" "$RF2_ROLE" "$RF2_SAT"
+            set_rfin "$SYSFS/rfin1" "$RF3_ROLE" "$RF3_SAT"
+            set_rfin "$SYSFS/rfin0" "$RF4_ROLE" "$RF4_SAT"
+            ;;
+        minidiseqc|unicable|jess)
+            echo 2 > "$SYSFS/mode"
+            ;;
+        *)
+            echo 3 > "$SYSFS/mode"
+            ;;
+    esac
 
-  case "$LNB_MODE" in
-    quattro)
-      echo "Configuring LNB in Quattro mode (mode=0)..."
-      [ -e /sys/lnb_conf/mode ] && echo 0 > /sys/lnb_conf/mode
-      ;;
-    unicable|jess)
-      echo "Configuring LNB in Unicable/JESS mode (mode=2, diseqc_only=0)..."
-      [ -e /sys/lnb_conf/mode ] && echo 2 > /sys/lnb_conf/mode
-      [ -e /sys/lnb_conf/diseqc_only ] && echo 0 > /sys/lnb_conf/diseqc_only
-      ;;
-    minidiseqc|toneburst)
-      echo "Configuring LNB in Mini-DiSEqC / Tone-Burst mode (mode=2, diseqc_only=0)..."
-      [ -e /sys/lnb_conf/mode ] && echo 2 > /sys/lnb_conf/mode
-      [ -e /sys/lnb_conf/diseqc_only ] && echo 0 > /sys/lnb_conf/diseqc_only
-      [ -z "$MINISATIP_EXTRA" ] && MINISATIP_EXTRA="-e 3 -d *:0-0"
-      ;;
-    *)
-      echo "Configuring LNB in Quad/DiSEqC 1.0 mode (mode=2, diseqc_only=0)..."
-      [ -e /sys/lnb_conf/mode ] && echo 2 > /sys/lnb_conf/mode
-      [ -e /sys/lnb_conf/diseqc_only ] && echo 0 > /sys/lnb_conf/diseqc_only
-      [ -z "$MINISATIP_EXTRA" ] && MINISATIP_EXTRA="-e 3 -d *:1-0"
-      ;;
-  esac
+    echo "$DEFAULT_TUNER" > "$SYSFS/default_tuner" 2>/dev/null
+    echo "$ACTIVE_PORTS"  > "$SYSFS/active_ports"  2>/dev/null
+    echo "$VOLTAGE_BOOST" > "$SYSFS/voltage_boost" 2>/dev/null
+    echo 0 > "$SYSFS/diseqc_only" 2>/dev/null
+}
 
-  # Treiber setzt diseqc_only beim Öffnen des Frontends teils zurück -> nach Start absichern
-  if [ "$LNB_MODE" != "quattro" ]; then
-    (
-      sleep 1
-      [ -e /sys/lnb_conf/mode ] && echo 2 > /sys/lnb_conf/mode
-      [ -e /sys/lnb_conf/diseqc_only ] && echo 0 > /sys/lnb_conf/diseqc_only
-    ) &
-  fi
+# Build -e list from ACTIVE_PORTS bitmask
+build_e_args() {
+    local mask="$1"
+    local args=""
+    local i bit
 
-  echo "Starting minisatip ($MINISATIP_EXTRA)..."
-#  LD_PRELOAD=/usr/lib/libtb100_dvb_shim.so /usr/bin/minisatip \
-  /usr/bin/minisatip \
-    -R /usr/share/minisatip/html \
-    -o 127.0.0.1:9000 -9 \
-    -b 3760000:8000000 \
-    --delsys 0:dvbs2,1:dvbs2,2:dvbs2,3:dvbs2,4:dvbs2,5:dvbs2,6:dvbs2,7:dvbs2 \
-    --adapter-timeout *:0 \
-    $MINISATIP_EXTRA
+    if [ "$mask" -eq 0 ] 2>/dev/null; then
+        echo "-e $DEFAULT_TUNER"
+        return
+    fi
+
+    for i in 0 1 2 3; do
+        bit=$((1 << i))
+        if [ $((mask & bit)) -ne 0 ]; then
+            args="$args -e $i"
+        fi
+    done
+
+    [ -z "$args" ] && args="-e $DEFAULT_TUNER"
+    echo "$args"
+}
+
+wait_net() {
+    for w in 1 2 3 4 5; do
+        ip addr show eth0 | grep -q "inet " && break
+        sleep 1
+    done
+}
+
+start() {
+    apply_sysfs
+    wait_net
+
+    E_ARGS=$(build_e_args "$ACTIVE_PORTS")
+
+    case "$LNB_MODE" in
+        quattro)
+            E_ARGS="-e 0 -e 1 -e 2 -e 3"
+            ;;
+    esac
+
+    echo "Starting minisatip (mode=$LNB_MODE default=$DEFAULT_TUNER active=$ACTIVE_PORTS boost=$VOLTAGE_BOOST)"
+    echo "  args: $E_ARGS"
+
+    /usr/bin/minisatip \
+        -R /usr/share/minisatip/html \
+        -o 127.0.0.1:9000 \
+        -9 \
+        -b 3760000:8000000 \
+        --delsys 0:dvbs2,1:dvbs2,2:dvbs2,3:dvbs2,4:dvbs2,5:dvbs2,6:dvbs2,7:dvbs2 \
+        --adapter-timeout *:0 \
+        $E_ARGS \
+        >/var/log/minisatip.log 2>&1 &
+}
+
+stop() {
+    killall minisatip 2>/dev/null
+    sleep 1
 }
 
 case "$1" in
-  start)
-    echo "Loading TB100 DVB kernel modules..."
-    modprobe tb100_mdscr
-    modprobe tb100_adapter
-    modprobe tb100_otp
-    sleep 1
-    mdev -s
-
-    echo "Renaming sec0 nodes to lpu0..."
-    for d in /dev/dvb/adapter*; do
-      [ -e "$d/sec0" ] && mv "$d/sec0" "$d/lpu0"
-    done
-
-    echo "Setting multicast route for SSDP/UPnP..."
-    route add -net 224.0.0.0 netmask 240.0.0.0 dev eth0 2>/dev/null
-
-    echo "Setting status LED to green..."
-    [ -f /sys/class/leds/ledred_status/brightness ] && echo 0 > /sys/class/leds/ledred_status/brightness
-    [ -f /sys/class/leds/ledgreen_status/brightness ] && echo 255 > /sys/class/leds/ledgreen_status/brightness
-
-    wait_net
-    apply_lnb_and_start
-    ;;
-  stop)
-    killall minisatip 2>/dev/null
-    ;;
-  restart)
-    killall minisatip 2>/dev/null
-    sleep 1
-    wait_net
-    apply_lnb_and_start
-    ;;
-  *)
-    echo "Usage: $0 {start|stop|restart}"
-    exit 1
-    ;;
+    start)   start ;;
+    stop)    stop ;;
+    restart) stop; start ;;
+    *)       echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
 esac
-

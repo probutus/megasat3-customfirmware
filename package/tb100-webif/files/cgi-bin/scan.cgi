@@ -9,7 +9,9 @@ SAT4="none"
 [ -f /data/sat.conf ] && . /data/sat.conf
 
 CH_CNT=0
+[ -f /data/lnb.conf ] && . /data/lnb.conf
 [ -f /data/channels.m3u8 ] && CH_CNT=$(grep -c '^#EXTINF' /data/channels.m3u8 2>/dev/null)
+[ -f /data/lnb.conf ] && . /data/lnb.conf
 
 sat_options() {
   CUR="$1"
