@@ -485,21 +485,23 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
                                 priv->last_cmd.msg[2], priv->last_cmd.msg[3],
                                 priv->last_cmd.msg[4]);
 			priv->has_diseqc_cmd = false;
-		} else if (mode == 2 && priv->has_diseqc_cmd) {
-			/* Master-Command verwerfen */
-			pr_info("tb100_diseqc: mode=2, master cmd skipped (burst only)\n");
-			priv->has_diseqc_cmd = false;
-		}
+                        } else if (mode == 2 && priv->has_diseqc_cmd) {
+				/* Master-Command senden, Burst bleibt aus */
+				msleep(15);
+				mxl5xx_diseqc_cmd(priv->inner_fe, tuner, &priv->last_cmd);
+				msleep(50);
+				pr_info("tb100_diseqc: mode=2, master cmd sent (no burst)\n");
+				priv->has_diseqc_cmd = false;
+			}
 
-		/* Mini-DiSEqC / Tone-Burst wirklich senden (SEC_MINI_A / SEC_MINI_B) */
-		if (priv->burst == SEC_MINI_A || priv->burst == SEC_MINI_B) {
-			msleep(50);
-			mxl5xx_diseqc_burst(priv->inner_fe, tuner, priv->burst);
-			msleep(50);
-			pr_info("tb100_burst(50): tuner=%u burst=%s\n",
-				tuner, (priv->burst == SEC_MINI_B) ? "B" : "A");
-		}
-
+			/* Burst nur senden wenn nicht mode 2 */
+			if (mode != 2 && (priv->burst == SEC_MINI_A || priv->burst == SEC_MINI_B)) {
+				msleep(50);
+				mxl5xx_diseqc_burst(priv->inner_fe, tuner, priv->burst);
+				msleep(50);
+				pr_info("tb100_burst: tuner=%u burst=%s\n",
+					tuner, (priv->burst == SEC_MINI_B) ? "B" : "A");
+			}
 		if (target_tone == SEC_TONE_ON)
 			mxl5xx_set_tone_hw(priv->inner_fe, tuner, SEC_TONE_ON);
 
