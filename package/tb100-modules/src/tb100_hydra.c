@@ -74,6 +74,7 @@ struct lnb_conf_state {
 	u32 mode;           /* 0=Quattro, 1=Quad, 2=Unicable/DiSEqC, 3=Single */
 	u32 rfin[4];        /* Zuordnung / Band-Maske für Tuner 0..3 */
 	u32 diseqc_only;
+	u32 voltage_boost;
 };
 
 #define MAX_HYDRA_DEVS 4
@@ -300,6 +301,8 @@ static ssize_t lnb_sysfs_show(struct kobject *kobj, struct attribute *attr, char
 		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->rfin[la->id - 1]);
 	case 5:
 		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->diseqc_only);
+	case 6:
+		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->voltage_boost);
 	default:
 		return -EINVAL;
 	}
@@ -330,6 +333,9 @@ static ssize_t lnb_sysfs_store(struct kobject *kobj, struct attribute *attr,
 	case 5:
 		lc->diseqc_only = val ? 1 : 0;
 		break;
+	case 6:
+		lc->voltage_boost = val ? 1 : 0;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -347,6 +353,7 @@ static struct lnb_sysfs_attr attr_rfin1 = { .attr = { .name = "rfin1", .mode = 0
 static struct lnb_sysfs_attr attr_rfin2 = { .attr = { .name = "rfin2", .mode = 0644 }, .id = 3 };
 static struct lnb_sysfs_attr attr_rfin3 = { .attr = { .name = "rfin3", .mode = 0644 }, .id = 4 };
 static struct lnb_sysfs_attr attr_diseqc = { .attr = { .name = "diseqc_only", .mode = 0644 }, .id = 5 };
+static struct lnb_sysfs_attr attr_boost = { .attr = { .name = "voltage_boost", .mode = 0644 }, .id = 6 };
 
 static struct attribute *lnb_default_attrs[] = {
 	&attr_mode.attr,
@@ -355,6 +362,7 @@ static struct attribute *lnb_default_attrs[] = {
 	&attr_rfin2.attr,
 	&attr_rfin3.attr,
 	&attr_diseqc.attr,
+	&attr_boost.attr,
 	NULL,
 };
 
@@ -407,6 +415,10 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 	priv->assigned_tuner = tuner;
 	mxl5xx_set_tuner(priv->inner_fe, tuner);
 	slot = &hdev->tuners[tuner];
+
+	if (slot->tctrl && slot->tctrl->parent)
+		((struct a8297_dev *)slot->tctrl->parent)->voltage_boost =
+			hdev->lnb_conf.voltage_boost;
 
 	mutex_lock(&slot->lock);
 
@@ -818,6 +830,7 @@ int hydra_device_register(struct i2c_adapter *adap, u8 addr, struct hydra_dev_cf
 	hdev->lnb_conf.rfin[2] = 2;
 	hdev->lnb_conf.rfin[3] = 3;
 	hdev->lnb_conf.diseqc_only = 0;
+	hdev->lnb_conf.voltage_boost = 0;
 
 	/* Chip-Version auslesen (1 = A1, 2 = B0) */
 	if (mxl5xx_get_chipversion(adap, addr, &chipver) == 0)
