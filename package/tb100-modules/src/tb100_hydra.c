@@ -372,8 +372,11 @@ static u32 tb100_select_tuner(struct tb100_fe_priv *priv)
 	u32 i;
 
 	/* Auf dem TB100 liegt RFIN1 am Gehäuse auf Tuner 3 (a8297@9 tctrl2) */
-	if (mode == 3 || mode == 2)
-		return 3;
+	if (mode == 3 || mode == 2) {
+		static const u32 demod_to_tuner[4] = { 3, 2, 1, 0 };
+		u32 demod = priv->demod_idx & 3;
+		return demod_to_tuner[demod];
+	}
 
 	if (priv->voltage == SEC_VOLTAGE_18)
 		want_bits |= 0x01;
