@@ -37,6 +37,20 @@ CONF
       rm -f /tmp/scan_src_*.m3u8
       TOTAL=0
 
+      # Passenden Adapter zum aktiven Port aus /data/lnb.conf bestimmen:
+      # Tuner 0 (RFIN4) -> adapter 0, Tuner 1 (RFIN3) -> adapter 1,
+      # Tuner 2 (RFIN2) -> adapter 2, Tuner 3 (RFIN1) -> adapter 3
+      SCAN_ADAPTER=0
+      if [ -f /data/lnb.conf ]; then
+        . /data/lnb.conf
+        if   [ $((ACTIVE_PORTS & 1)) -ne 0 ]; then SCAN_ADAPTER=0
+        elif [ $((ACTIVE_PORTS & 2)) -ne 0 ]; then SCAN_ADAPTER=1
+        elif [ $((ACTIVE_PORTS & 4)) -ne 0 ]; then SCAN_ADAPTER=2
+        elif [ $((ACTIVE_PORTS & 8)) -ne 0 ]; then SCAN_ADAPTER=3
+        else SCAN_ADAPTER=${DEFAULT_TUNER:-0}
+        fi
+      fi
+
       scan_port() {
         SRC="$1"
         SAT="$2"
@@ -55,7 +69,7 @@ CONF
 
         echo "=========================================="
         echo "Scanne Port $SRC ($SAT) ab $FREQ MHz $POL..."
-        /usr/bin/tb100_scan -a 3 -s "$SRC" -f "$FREQ" -p "$POL" -r "$SR" -m "$MSYS" -i "$HOST_IP" -o "/tmp/scan_src_${SRC}.m3u8"
+        /usr/bin/tb100_scan -a "$SCAN_ADAPTER" -s "$SRC" -f "$FREQ" -p "$POL" -r "$SR" -m "$MSYS" -i "$HOST_IP" -o "/tmp/scan_src_${SRC}.m3u8"
         if [ -f "/tmp/scan_src_${SRC}.m3u8" ]; then
           CNT=$(grep -c '^#EXTINF' "/tmp/scan_src_${SRC}.m3u8" 2>/dev/null)
           TOTAL=$((TOTAL + CNT))
