@@ -86,6 +86,14 @@ cat << HTML
     <a class="btn" href="/cgi-bin/lnb.cgi">LNB / Tuner konfigurieren →</a>
   </div>
 
+  <div class="card" id="tuners">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.8rem;">
+      <h2 style="margin:0;">Tuner-Status (Live)</h2>
+      <a href="http://${CUR_IP}:8080" target="_blank" class="hint" style="color:var(--accent);text-decoration:none;">Minisatip WebUI ↗</a>
+    </div>
+    <div id="tuner-list" class="hint">Lade Tuner-Daten...</div>
+  </div>
+
   <div class="card" id="network">
     <h2>Netzwerkkonfiguration</h2>
     <form action="/cgi-bin/net.cgi" method="post">
@@ -111,6 +119,66 @@ cat << HTML
     <a href="/cgi-bin/update.cgi" class="btn" style="background:var(--danger);color:#fff;">Firmware-Update öffnen →</a>
   </div>
 </main>
+<script>
+function updateTuners() {
+  var container = document.getElementById('tuner-list');
+  var url = window.location.protocol + '//' + window.location.hostname + ':8080/state.json';
+
+  fetch(url)
+    .then(function(res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    })
+    .then(function(data) {
+      var count = data.ad_type ? data.ad_type.length : 0;
+      if (count === 0) {
+        container.innerHTML = 'Keine aktiven Tuner gefunden.';
+        return;
+      }
+
+      var html = '<table style="width:100%;border-collapse:collapse;font-size:0.88rem;text-align:left;">' +
+        '<thead><tr style="border-bottom:1px solid var(--border);color:var(--muted);">' +
+        '<th style="padding:0.4rem;">Tuner</th>' +
+        '<th style="padding:0.4rem;">System</th>' +
+        '<th style="padding:0.4rem;">Frequenz</th>' +
+        '<th style="padding:0.4rem;">Signal (STR / SNR)</th>' +
+        '<th style="padding:0.4rem;">Streams</th>' +
+        '</tr></thead><tbody>';
+
+      for (var i = 0; i < count; i++) {
+        var enabled = data.ad_enabled ? data.ad_enabled[i] : 1;
+        var sys = data.ad_sys ? data.ad_sys[i] : '-';
+        var freq = data.ad_freq ? data.ad_freq[i] : 0;
+        var pol = data.ad_pol ? (data.ad_pol[i] === 1 ? 'V' : (data.ad_pol[i] === 2 ? 'H' : '')) : '';
+        var str = data.ad_strength ? Math.round((data.ad_strength[i] / 255) * 100) : 0;
+        var snr = data.ad_snr ? Math.round((data.ad_snr[i] / 255) * 100) : 0;
+        var pids = data.ad_pids ? data.ad_pids[i] : '';
+
+        var isDisabled = enabled === 0 || sys === 'disabled';
+        var freqText = freq > 0 ? Math.round(freq / 1000) + ' MHz ' + pol : '–';
+        var statusColor = isDisabled ? 'var(--muted)' : 'var(--text)';
+
+        html += '<tr style="border-bottom:1px solid rgba(51,65,85,0.5);color:' + statusColor + ';">' +
+          '<td style="padding:0.45rem;"><b>#' + i + '</b></td>' +
+          '<td style="padding:0.45rem;">' + (isDisabled ? 'Deaktiviert' : String(sys).toUpperCase()) + '</td>' +
+          '<td style="padding:0.45rem;">' + freqText + '</td>' +
+          '<td style="padding:0.45rem;">' + (isDisabled ? '–' : str + '% / ' + snr + '%') + '</td>' +
+          '<td style="padding:0.45rem;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + pids + '">' +
+          (isDisabled ? '–' : (pids || 'Bereit')) +
+          '</td></tr>';
+      }
+
+      html += '</tbody></table>';
+      container.innerHTML = html;
+    })
+    .catch(function(err) {
+      container.innerHTML = '<span style="color:var(--danger);">Fehler beim Laden von Port 8080 (' + err.message + '). Läuft minisatip?</span>';
+    });
+}
+
+updateTuners();
+setInterval(updateTuners, 5000);
+</script>
 </body>
 </html>
 HTML
