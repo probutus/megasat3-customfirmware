@@ -18,44 +18,8 @@
 #include <linux/gpio.h> 
 #include "dvb_frontend.h"
 #include "tb100_mxl5xx.h"
+#include "tb100_allegro.h"
 #include "mxl5xx_defs.h"
-
-/* Exakte Struct-Layouts passend zu create_fe.c */
-struct tb100_gpio_desc {
-	int gpio;
-	int active_low;
-	u32 delay_ms;
-	u32 postdelay_ms;
-};
-
-struct a8297_tctrl {
-	u32 index;
-	u32 channel;
-	struct i2c_client *client;
-	void *parent;
-};
-
-struct a8297_dev {
-	struct i2c_client *client;
-	u32 lnb_index;
-	struct mutex lock;
-	int irq_enabled;
-	struct tb100_gpio_desc rst_gpio;
-	struct tb100_gpio_desc en_gpio;
-	int irq_gpio;
-	struct work_struct fault_work;
-	u32 work_pad;
-	int fault_pending;
-	u8 reg_ctrl_shadow;
-	u8 has_rst;
-	u8 has_en;
-	u8 reg_tone_shadow;
-	struct a8297_tctrl tctrl1;
-	struct a8297_tctrl tctrl2;
-	u32 voltage_boost;
-	struct dentry *debugfs_dir;
-	struct list_head list;
-};
 
 struct hydra_dev_cfg {
 	u32 reserved0;      /* +0x00 */
@@ -218,6 +182,66 @@ static int a8297_read_regs(struct a8297_dev *dev, u8 *r0, u8 *r1)
 	return 0;
 }
 
+static void a8297_ensure_awake(struct a8297_dev *dev)
+{
+	u8 dummy0 = 0, dummy1 = 0;
+	int want_en = dev->en_gpio.active_low ? 0 : 1;   /* bei act_low=0 -> 1 (EIN) */
+	int want_rst = dev->rst_gpio.active_low ? 1 : 0; /* bei act_low=1 -> 1 (Reset frei!) */
+
+	if (dev->awake_done &&
+	    (!dev->has_en || gpio_get_value(dev->en_gpio.gpio) == want_en) &&
+	    (!dev->has_rst || gpio_get_value(dev->rst_gpio.gpio) == want_rst))
+		return;
+
+	pr_info("a8297_wakeup: addr=0x%02x setting EN(%d)->%d, RST(%d)->%d\n",
+		dev->client ? dev->client->addr : 0,
+		dev->en_gpio.gpio, want_en,
+		dev->rst_gpio.gpio, want_rst);
+
+	/* 1. Enable aktivieren (1) */
+	if (dev->has_en && gpio_is_valid(dev->en_gpio.gpio)) {
+		gpio_set_value(dev->en_gpio.gpio, want_en);
+		msleep(dev->en_gpio.postdelay_ms ? dev->en_gpio.postdelay_ms : 10);
+	}
+
+	/* 2. Reset freigeben (1) */
+	if (dev->has_rst && gpio_is_valid(dev->rst_gpio.gpio)) {
+		gpio_set_value(dev->rst_gpio.gpio, want_rst);
+		msleep(dev->rst_gpio.postdelay_ms ? dev->rst_gpio.postdelay_ms : 10);
+	}
+
+	dev->awake_done = 1;
+
+	a8297_read_regs(dev, &dummy0, &dummy1);
+	pr_info("a8297_wakeup: addr=0x%02x dummy read -> r0=0x%02x, r1=0x%02x\n",
+		dev->client ? dev->client->addr : 0, dummy0, dummy1);
+}
+
+static void a8297_sleep_if_idle(struct a8297_dev *dev)
+{
+	int off_en = dev->en_gpio.active_low ? 1 : 0;   /* bei act_low=0 -> 0 (AUS) */
+	int off_rst = dev->rst_gpio.active_low ? 0 : 1; /* bei act_low=1 -> 0 (Reset aktiv!) */
+
+	if (!dev->awake_done)
+		return;
+
+	if ((dev->reg_ctrl_shadow & 0x88) != 0)
+		return;
+
+	pr_info("a8297_sleep: addr=0x%02x putting chip to sleep\n",
+		dev->client ? dev->client->addr : 0);
+
+	if (dev->has_rst && gpio_is_valid(dev->rst_gpio.gpio))
+		gpio_set_value(dev->rst_gpio.gpio, off_rst);
+
+	if (dev->has_en && gpio_is_valid(dev->en_gpio.gpio))
+		gpio_set_value(dev->en_gpio.gpio, off_en);
+
+	dev->reg_ctrl_shadow = 0;
+	dev->reg_tone_shadow = 0;
+	dev->awake_done = 0;
+}
+
 static int a8297_verify_ok(struct a8297_tctrl *tctrl, bool wait_tone_idle)
 {
 	struct a8297_dev *dev;
@@ -242,8 +266,8 @@ static int a8297_verify_ok(struct a8297_tctrl *tctrl, bool wait_tone_idle)
 		ch + 1, ch, r0, r1, volt_mask, tone_mask);
 	msleep(10);
 
-	/* 2. Live-Status prüfen */
-	for (retry = 0; retry < 20; retry++) {
+	/* 2. Live-Status prüfen (bis zu 30x = 600ms für Kaltstart-Rampe von 0V auf 18V) */
+	for (retry = 0; retry < 35; retry++) {
 		mutex_lock(&dev->lock);
 		ret = a8297_read_regs(dev, &r0, &r1);
 		mutex_unlock(&dev->lock);
@@ -253,9 +277,8 @@ static int a8297_verify_ok(struct a8297_tctrl *tctrl, bool wait_tone_idle)
 		pr_info("a8297_verify: LNB%u (ch=%u) try=%d -> r0=0x%02x, r1=0x%02x\n",
 			ch + 1, ch, retry, r0, r1);
 
-		/* Spannung prüfen (bis zu 15x = 300ms für Kaltstart-Rampe) */
 		if (r0 & volt_mask) {
-			if (retry < 15) {
+			if (retry < 30) {
 				msleep(20);
 				continue;
 			}
@@ -265,7 +288,6 @@ static int a8297_verify_ok(struct a8297_tctrl *tctrl, bool wait_tone_idle)
 			return -EIO;
 		}
 
-		/* Ton/DiSEqC prüfen (nur wenn angefordert) */
 		if (wait_tone_idle && (r1 & tone_mask)) {
 			msleep(10);
 			continue;
@@ -281,41 +303,6 @@ static int a8297_verify_ok(struct a8297_tctrl *tctrl, bool wait_tone_idle)
 		ch + 1, ch, r1, tone_mask);
 	return -EIO;
 }
-
-static void a8297_ensure_awake(struct a8297_dev *dev)
-{
-	u8 dummy0 = 0, dummy1 = 0;
-
-	if (dev->irq_enabled)
-		return;
-
-	pr_info("a8297_wakeup: addr=0x%02x has_en=%u (gpio=%d, act_low=%d, post=%ums) has_rst=%u (gpio=%d, act_low=%d, post=%ums)\n",
-		dev->client ? dev->client->addr : 0,
-		dev->has_en, dev->en_gpio.gpio, dev->en_gpio.active_low, dev->en_gpio.postdelay_ms,
-		dev->has_rst, dev->rst_gpio.gpio, dev->rst_gpio.active_low, dev->rst_gpio.postdelay_ms);
-
-	/* 1. Enable-GPIO setzen & postdelay_ms (+0x34) abwarten */
-	if (dev->has_en && gpio_is_valid(dev->en_gpio.gpio)) {
-		gpio_set_value(dev->en_gpio.gpio, dev->en_gpio.active_low);
-		if (dev->en_gpio.postdelay_ms)
-			msleep(dev->en_gpio.postdelay_ms);
-	}
-
-	/* 2. Reset-GPIO freigeben & postdelay_ms (+0x24) abwarten */
-	if (dev->has_rst && gpio_is_valid(dev->rst_gpio.gpio)) {
-		gpio_set_value(dev->rst_gpio.gpio, dev->rst_gpio.active_low == 0);
-		if (dev->rst_gpio.postdelay_ms)
-			msleep(dev->rst_gpio.postdelay_ms);
-	}
-
-	dev->irq_enabled = 1;
-
-	/* 3. Wie im Original allegro_wakeup(): Dummy-Read nach dem Aufwachen */
-	a8297_read_regs(dev, &dummy0, &dummy1);
-	pr_info("a8297_wakeup: dummy read after wakeup -> r0=0x%02x, r1=0x%02x\n",
-		dummy0, dummy1);
-}
-
 /* --- Sysfs /sys/lnb_conf/* --- */
 
 struct lnb_sysfs_attr {
@@ -463,61 +450,68 @@ static int a8297_set_voltage_hw(struct a8297_tctrl *tctrl, fe_sec_voltage_t volt
 	dev = tctrl->parent;
 	mutex_lock(&dev->lock);
 
-	/* 1. Sicherstellen, dass der A8297 per GPIO aufgeweckt wurde (inkl. postdelay_ms + Dummy-Read) */
-	a8297_ensure_awake(dev);
-
 	en_bit = (tctrl->channel == 0) ? 0x08 : 0x80;
-	val = dev->reg_ctrl_shadow;
 
 	if (volt == SEC_VOLTAGE_OFF) {
-		val &= ~en_bit;
+		if (!dev->awake_done) {
+			mutex_unlock(&dev->lock);
+			return 0;
+		}
+
+		val = dev->reg_ctrl_shadow & ~en_bit;
 		pr_info("a8297_set_voltage: addr=0x%02x ch=%u OFF -> ctrl=0x%02x\n",
 			dev->client ? dev->client->addr : 0, tctrl->channel, val);
 		ret = a8297_write_ctrl(dev, val);
-	} else {
-		/* Falls der Kanal vorher aus war: Enable-Bit kurz auf 0 setzen,
-		 * um eventuelle Power-Up/UVLO-Fault-Latches im A8297 sicher zu löschen!
-		 */
-		if (!(val & en_bit)) {
-			a8297_write_ctrl(dev, val & ~en_bit);
-			msleep(5);
+		if (!ret) {
+			u8 r1 = 0;
+			if (val & 0x08)
+				r1 |= 0x01;
+			if (val & 0x80)
+				r1 |= 0x10;
+			a8297_write_reg1(dev, r1);
 		}
 
-		/* Allegro A8297 Spannungs-Bits:
-		 * Kanal 0 (tctrl1): Bits [3:0] (Bit 3 = Enable, Bits [2:0] = VSEL)
-		 * Kanal 1 (tctrl2): Bits [7:4] (Bit 7 = Enable, Bits [6:4] = VSEL)
-		 * 13V = 0x4 (bzw. 0x6 mit Boost), 18V = 0x0 (bzw. 0x2 mit Boost)
-		 */
-		if (volt == SEC_VOLTAGE_13)
-			vbits = dev->voltage_boost ? 0x06 : 0x04;
-		else
-			vbits = dev->voltage_boost ? 0x02 : 0x00;
-
-		if (tctrl->channel == 0)
-			val = (val & 0xf0) | 0x08 | vbits;
-		else
-			val = (val & 0x0f) | 0x80 | (vbits << 4);
-
-		pr_info("a8297_set_voltage: addr=0x%02x ch=%u volt=%s (boost=%u) -> ctrl=0x%02x\n",
-			dev->client ? dev->client->addr : 0, tctrl->channel,
-			(volt == SEC_VOLTAGE_13) ? "13V" : "18V",
-			dev->voltage_boost, val);
-
-		ret = a8297_write_ctrl(dev, val);
+		a8297_sleep_if_idle(dev);
+		mutex_unlock(&dev->lock);
+		return ret;
 	}
 
+	/* Spannung einschalten (13V / 18V): Chip zuerst per GPIO aufwecken */
+	a8297_ensure_awake(dev);
+
+	val = dev->reg_ctrl_shadow;
+	if (!(val & en_bit)) {
+		a8297_write_ctrl(dev, val & ~en_bit);
+		msleep(5);
+	}
+
+	if (volt == SEC_VOLTAGE_13)
+		vbits = dev->voltage_boost ? 0x06 : 0x04;
+	else
+		vbits = dev->voltage_boost ? 0x02 : 0x00;
+
+	if (tctrl->channel == 0)
+		val = (val & 0xf0) | 0x08 | vbits;
+	else
+		val = (val & 0x0f) | 0x80 | (vbits << 4);
+
+	pr_info("a8297_set_voltage: addr=0x%02x ch=%u volt=%s (boost=%u) -> ctrl=0x%02x\n",
+		dev->client ? dev->client->addr : 0, tctrl->channel,
+		(volt == SEC_VOLTAGE_13) ? "13V" : "18V",
+		dev->voltage_boost, val);
+
+	ret = a8297_write_ctrl(dev, val);
 	if (!ret) {
 		u8 r1 = 0;
 		if (val & 0x08)
-			r1 |= 0x01; /* TONE1 Gate aktivieren */
+			r1 |= 0x01;
 		if (val & 0x80)
-			r1 |= 0x10; /* TONE2 Gate aktivieren */
+			r1 |= 0x10;
 		a8297_write_reg1(dev, r1);
 	}
 	mutex_unlock(&dev->lock);
 
-	/* 150 ms Wartezeit für Spannungsrampe des A8297 */
-	if (!ret && volt != SEC_VOLTAGE_OFF)
+	if (!ret)
 		msleep(150);
 
 	return ret;
@@ -582,12 +576,14 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 			return ret;
 		}
 
+		if (target_volt != SEC_VOLTAGE_OFF) {
 		/* Prüft r0 (Overcurrent) und r1 (Voltage OK) */
-		ret = a8297_verify_ok(slot->tctrl, false);
-		if (ret) {
-			pr_err("tb100_apply_lnb: a8297_verify_ok failed (ret=%d)\n", ret);
-			mutex_unlock(&slot->lock);
-			return ret;
+			ret = a8297_verify_ok(slot->tctrl, false);
+			if (ret) {
+				pr_err("tb100_apply_lnb: a8297_verify_ok failed (ret=%d)\n", ret);
+				mutex_unlock(&slot->lock);
+				return ret;
+			}
 		}
 
 		/* Mode 3 = Single: DiSEqC komplett ignorieren */

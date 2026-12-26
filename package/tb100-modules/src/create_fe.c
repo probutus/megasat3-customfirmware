@@ -20,13 +20,7 @@
 #include "stv6120.h"
 #include "lnbh24.h"
 #include "tb100_dvb.h"
-
-struct tb100_gpio_desc {
-	int gpio;
-	int active_low;
-	u32 delay_ms;
-	u32 postdelay_ms;
-};
+#include "tb100_allegro.h"
 
 /*
  * Shared-Context für Multi-Demodulator-Chips (Hydra MxL584/544 & MxL258/254)
@@ -895,35 +889,6 @@ void tb100_detach_fe_and_children(struct tb100_fe_handle *h)
 	}
 }
 EXPORT_SYMBOL(tb100_detach_fe_and_children);
-
-struct a8297_tctrl {
-	u32 index;                 /* +0x00: tctrl1-index / tctrl2-index (0..3) */
-	u32 channel;               /* +0x04: 0 = Ausgang 1 (tctrl1), 1 = Ausgang 2 (tctrl2) */
-	struct i2c_client *client; /* +0x08: I2C-Client (0x08 oder 0x09) */
-	void *parent;              /* +0x0c: Zeiger auf struct a8297_dev */
-};
-
-struct a8297_dev {
-	struct i2c_client *client;        /* +0x00 */
-	u32 lnb_index;                    /* +0x04 */
-	struct mutex lock;                /* +0x08 (12 Bytes auf ARC ohne DEBUG_MUTEXES) */
-	int irq_enabled;                  /* +0x14 */
-	struct tb100_gpio_desc rst_gpio;  /* +0x18 (16 Bytes) */
-	struct tb100_gpio_desc en_gpio;   /* +0x28 (16 Bytes) */
-	int irq_gpio;                     /* +0x38 */
-	struct work_struct fault_work;    /* +0x3c (20 Bytes) */
-	u32 awake_done;                   /* +0x4c */
-	int fault_pending;                /* +0x50 */
-	u8 reg_ctrl_shadow;               /* +0x54 */
-	u8 has_rst;                       /* +0x55 */
-	u8 has_en;                        /* +0x56 */
-	u8 reg_tone_shadow;               /* +0x57 */
-	struct a8297_tctrl tctrl1;        /* +0x58 (16 Bytes) */
-	struct a8297_tctrl tctrl2;        /* +0x68 (16 Bytes) */
-	u32 voltage_boost;                /* +0x78 */
-	struct dentry *debugfs_dir;       /* +0x7c */
-	struct list_head list;            /* +0x80 */
-};
 
 LIST_HEAD(a8297_tctrl_list);
 EXPORT_SYMBOL(a8297_tctrl_list);
