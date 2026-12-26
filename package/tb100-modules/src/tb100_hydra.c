@@ -48,7 +48,7 @@ struct a8297_dev {
 	u8 reg_ctrl_shadow;
 	u8 has_rst;
 	u8 has_en;
-	u8 pad57;
+	u8 reg_tone_shadow;
 	struct a8297_tctrl tctrl1;
 	struct a8297_tctrl tctrl2;
 	u32 voltage_boost;
@@ -154,76 +154,119 @@ static int a8297_write_ctrl(struct a8297_dev *dev, u8 val)
 
 static int a8297_write_reg1(struct a8297_dev *dev, u8 val)
 {
-        u8 buf[2] = { 0x01, val };
-        struct i2c_msg msg = {
-                .addr = dev->client->addr,
-                .flags = 0,
-                .len = 2,
-                .buf = buf,
-        };
-        int ret = i2c_transfer(dev->client->adapter, &msg, 1);
+	u8 buf[2] = { 0x01, val };
+	struct i2c_msg msg = {
+		.addr = dev->client->addr,
+		.flags = 0,
+		.len = 2,
+		.buf = buf,
+	};
+	int ret = i2c_transfer(dev->client->adapter, &msg, 1);
 
-        if (ret == 1)
-                return 0;
-        dev_err(&dev->client->dev, "a8297 reg1 i2c write failed: %d\n", ret);
-        return -EIO;
+	if (ret == 1) {
+		dev->reg_tone_shadow = val;
+		return 0;
+	}
+	dev_err(&dev->client->dev, "a8297 reg1 i2c write failed: %d\n", ret);
+	return -EIO;
 }
 
 static int a8297_read_regs(struct a8297_dev *dev, u8 *r0, u8 *r1)
 {
-        u8 val = 0;
-        struct i2c_msg msg = {
-                .addr = dev->client->addr,
-                .flags = I2C_M_RD,
-                .len = 1,
-                .buf = &val,
-        };
-        int ret;
+	static const u8 reg_addr0 = 0x00;
+	static const u8 reg_addr1 = 0x01;
+	static u8 val0, val1;
+	int ret;
 
-        if (!dev || !dev->client)
-                return -ENODEV;
+	if (!dev || !dev->client)
+		return -ENODEV;
 
-        ret = i2c_transfer(dev->client->adapter, &msg, 1);
-        if (ret != 1) {
-                dev_err(&dev->client->dev,
-                        "a8297 1-byte i2c read failed (addr=0x%02x, ret=%d)\n",
-                        dev->client->addr, ret);
-                return (ret < 0) ? ret : -EIO;
-        }
+	/* 1. Register-Adresse 0x00 schreiben (1 Byte) + STOP */
+	ret = i2c_master_send(dev->client, &reg_addr0, 1);
+	if (ret != 1) {
+		dev_err(&dev->client->dev, "a8297 reg0 write addr failed: %d\n", ret);
+		return (ret < 0) ? ret : -EIO;
+	}
 
-        if (r0)
-                *r0 = val;
-        if (r1)
-                *r1 = 0;
-        return 0;
+	/* 2. Status-Register 0 direkt lesen (1 Byte) + STOP */
+	ret = i2c_master_recv(dev->client, &val0, 1);
+	if (ret != 1) {
+		dev_err(&dev->client->dev, "a8297 reg0 read data failed: %d\n", ret);
+		return (ret < 0) ? ret : -EIO;
+	}
+
+	/* 3. Register-Adresse 0x01 schreiben (1 Byte) + STOP */
+	ret = i2c_master_send(dev->client, &reg_addr1, 1);
+	if (ret != 1) {
+		dev_err(&dev->client->dev, "a8297 reg1 write addr failed: %d\n", ret);
+		return (ret < 0) ? ret : -EIO;
+	}
+
+	/* 4. Status-Register 1 direkt lesen (1 Byte) + STOP */
+	ret = i2c_master_recv(dev->client, &val1, 1);
+	if (ret != 1) {
+		dev_err(&dev->client->dev, "a8297 reg1 read data failed: %d\n", ret);
+		return (ret < 0) ? ret : -EIO;
+	}
+
+	if (r0)
+		*r0 = val0;
+	if (r1)
+		*r1 = val1;
+
+	return 0;
 }
 
-static int a8297_verify_ok(struct a8297_tctrl *tctrl)
+static int a8297_verify_ok(struct a8297_tctrl *tctrl, bool wait_tone_idle)
 {
-        struct a8297_dev *dev;
-        u8 r0 = 0, r1 = 0;
-        u8 fault_mask;
-        int ret;
+	struct a8297_dev *dev;
+	u8 r0 = 0, r1 = 0;
+	u8 ch, volt_mask, tone_mask;
+	int retry, ret = 0;
 
-        if (!tctrl || !tctrl->parent)
-                return 0;
+	if (!tctrl || !tctrl->parent)
+		return 0;
 
-        dev = tctrl->parent;
-        mutex_lock(&dev->lock);
-        ret = a8297_read_regs(dev, &r0, &r1);
-        mutex_unlock(&dev->lock);
-        if (ret)
-                return ret;
+	dev = tctrl->parent;
+	ch = tctrl->channel & 1;
 
-        fault_mask = (tctrl->channel == 0) ? 0x08 : 0x80;
-        if (r0 & fault_mask) {
-                dev_err(&dev->client->dev,
-                        "a8297 ch %u overcurrent/thermal fault (r0=0x%02x)\n",
-                        tctrl->channel, r0);
-                return -EIO;
-        }
+	/* Dynamische Bitmasken passend zum aktuellen LNB-Kanal (ch = 0 -> LNB1, ch = 1 -> LNB2):
+	 * ch = 0: volt_mask = 0x11 (Bit 0 & Bit 4), tone_mask = 0x04 (Bit 2)
+	 * ch = 1: volt_mask = 0x22 (Bit 1 & Bit 5), tone_mask = 0x08 (Bit 3)
+	 */
+	volt_mask = (1 << ch) | (1 << (ch + 4));
+	tone_mask = (1 << (ch + 2));
 
-        return 0;
+	for (retry = 0; retry < 10; retry++) {
+		mutex_lock(&dev->lock);
+		ret = a8297_read_regs(dev, &r0, &r1);
+		mutex_unlock(&dev->lock);
+		if (ret)
+			return ret;
+
+		/* Prüft ausschließlich den aktuell aktivierten LNB-Ausgang (ch) in r0 */
+		if (r0 & volt_mask) {
+			if (retry < 25) {
+				msleep(20);
+				continue;
+			}
+			dev_err(&dev->client->dev,
+				"a8297 LNB%u (ch %u) voltage fault (r0=0x%02x, mask=0x%02x)\n",
+				ch + 1, ch, r0, volt_mask);
+			return -EIO;
+		}
+
+		/* Prüft das Tone/DiSEqC-Busy-Bit für den aktuellen Kanal in r1 */
+		if (!wait_tone_idle || !(r1 & tone_mask))
+			return 0;
+
+		msleep(10);
+	}
+
+	dev_err(&dev->client->dev,
+		"a8297 LNB%u (ch %u) tone busy timeout (r1=0x%02x, mask=0x%02x)\n",
+		ch + 1, ch, r1, tone_mask);
+	return -EIO;
 }
 
 static int a8297_set_voltage_hw(struct a8297_tctrl *tctrl, fe_sec_voltage_t volt)
@@ -473,14 +516,10 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 			return ret;
 		}
 
-		for (retry = 0; retry < 5; retry++) {
-			msleep(20);
-			ret = a8297_verify_ok(slot->tctrl);
-			if (ret == 0)
-				break;
-		}
+		/* Prüft r0 (Overcurrent) und r1 (Voltage OK) */
+		ret = a8297_verify_ok(slot->tctrl, false);
 		if (ret) {
-			pr_err("tb100_apply_lnb: a8297_verify_ok failed after 5 retries (ret=%d)\n", ret);
+			pr_err("tb100_apply_lnb: a8297_verify_ok failed (ret=%d)\n", ret);
 			mutex_unlock(&slot->lock);
 			return ret;
 		}
@@ -529,7 +568,7 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 			}
 
 			/* Burst nur senden wenn nicht mode 2 */
-			if (mode != 2 && (priv->burst == SEC_MINI_A || priv->burst == SEC_MINI_B)) {
+			if (mode != 2 && mode != 3 && (priv->burst == SEC_MINI_A || priv->burst == SEC_MINI_B)) {
 				msleep(50);
 				mxl5xx_diseqc_burst(priv->inner_fe, tuner, priv->burst);
 				msleep(50);
@@ -559,12 +598,43 @@ static int tb100_fe_init(struct dvb_frontend *fe)
 	return 0;
 }
 
+static int tb100_fe_set_voltage(struct dvb_frontend *fe, fe_sec_voltage_t voltage)
+{
+        struct tb100_fe_priv *priv = fe->demodulator_priv;
+
+        priv->voltage = voltage;
+
+        /* Bei SEC_VOLTAGE_OFF direkt abschalten, falls kein anderer Demod den Tuner nutzt */
+        if (voltage == SEC_VOLTAGE_OFF) {
+                struct tb100_hydra_dev *hdev = priv->hdev;
+                u32 tuner = priv->assigned_tuner & 3;
+                struct tb100_tuner_slot *slot = &hdev->tuners[tuner];
+                struct tb100_fe_priv *other;
+                bool in_use = false;
+
+                mutex_lock(&slot->lock);
+                list_for_each_entry(other, &hdev->fe_list, list) {
+                        if (other != priv && other->assigned_tuner == tuner &&
+                            other->voltage != SEC_VOLTAGE_OFF) {
+                                in_use = true;
+                                break;
+                        }
+                }
+                if (!in_use && slot->tctrl) {
+                        a8297_set_voltage_hw(slot->tctrl, SEC_VOLTAGE_OFF);
+                        slot->last_band_cfg = 0xffffffff;
+                }
+                mutex_unlock(&slot->lock);
+        }
+        return 0;
+}
+
 static int tb100_fe_sleep(struct dvb_frontend *fe)
 {
 	struct tb100_fe_priv *priv = fe->demodulator_priv;
 
-	/* Hardware-Tuner aktiv lassen (ersetzt close(fe_fd)-Suppression im Shim) */
 	priv->last_freq = 0;
+	return tb100_fe_set_voltage(fe, SEC_VOLTAGE_OFF); /*new*/
 	return 0;
 }
 
@@ -598,13 +668,15 @@ static void tb100_normalize_dtv_cache(struct dtv_frontend_properties *p)
 
 static int tb100_fe_set_frontend(struct dvb_frontend *fe)
 {
-	struct tb100_fe_priv *priv;
+	struct tb100_fe_priv *priv = NULL;
 	int ret;
 
         if (!fe || !fe->demodulator_priv) {
             pr_err("tb100_hydra: NULL fe or demodulator_priv\n");
             return -ENODEV;
         }
+
+        priv = fe->demodulator_priv;
 
         tb100_normalize_dtv_cache(&fe->dtv_property_cache);
         pr_info("TB100_CALL: set_frontend demod=%u freq=%u\n", priv->demod_idx, fe->dtv_property_cache.frequency);
@@ -735,7 +807,7 @@ static int tb100_fe_get_frontend(struct dvb_frontend *fe)
 	fe->dtv_property_cache = priv->inner_fe->dtv_property_cache;
 	return ret;
 }
-
+/* old implementation
 static int tb100_fe_set_voltage(struct dvb_frontend *fe, fe_sec_voltage_t voltage)
 {
 	struct tb100_fe_priv *priv = fe->demodulator_priv;
@@ -746,6 +818,7 @@ static int tb100_fe_set_voltage(struct dvb_frontend *fe, fe_sec_voltage_t voltag
 	priv->voltage = voltage;
 	return 0;
 }
+*/
 
 static int tb100_fe_set_tone(struct dvb_frontend *fe, fe_sec_tone_mode_t tone)
 {
