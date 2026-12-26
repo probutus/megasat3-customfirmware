@@ -1,4 +1,6 @@
 #!/bin/sh
+PATH="/sbin:/usr/sbin:/bin:/usr/bin"
+
 # Defaults laden
 LNB_MODE="single"
 DEFAULT_TUNER=0
@@ -81,46 +83,82 @@ SAT_B="$SAT_B"
 CONF
   sync
 
-  # Redirect back to form (Post-Redirect-Get)
   echo "Status: 302 Found"
   echo "Location: /cgi-bin/lnb.cgi?saved=1"
   echo ""
-  # Restart in background
   ( sleep 1; /etc/init.d/S90minisatip restart >/dev/null 2>&1 ) &
   exit 0
-
 fi
 
 # ---------- GET: Formular ----------
 echo "Content-type: text/html; charset=utf-8"
 echo ""
 
+CUR_IP=$(/sbin/ip addr show eth0 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1)
+CH_CNT=0
+[ -f /data/channels.m3u8 ] && CH_CNT=$(grep -c '^#EXTINF' /data/channels.m3u8 2>/dev/null)
+
 sel() { [ "$1" = "$2" ] && echo "selected"; }
 chk() { local bit=$1; [ $((ACTIVE_PORTS & bit)) -ne 0 ] && echo "checked"; }
 
-cat << 'HTMLHEAD'
+cat << HTMLHEAD
 <!DOCTYPE html>
 <html lang="de">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LNB / Tuner</title>
+<title>Megasat SAT>IP Server 3 – LNB / Tuner</title>
 <style>
-:root{--bg:#0f172a;--card:#1e293b;--border:#334155;--text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8;--input:#0f172a}
-body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);padding:2rem}
-.card{max-width:720px;margin:0 auto;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:1.5rem 1.8rem}
-h2,h3{color:var(--accent);margin-top:0}
-label{display:block;margin:0.85rem 0 0.25rem;font-size:0.88rem;color:var(--muted)}
-select,input[type=number]{width:100%;padding:0.5rem 0.65rem;background:var(--input);border:1px solid var(--border);border-radius:6px;color:var(--text)}
-.row{display:flex;gap:0.8rem;flex-wrap:wrap}
-.row>*{flex:1;min-width:140px}
-button{margin-top:1.4rem;padding:0.7rem 1.4rem;background:var(--accent);color:#0f172a;border:0;border-radius:6px;font-weight:700;cursor:pointer}
-.hint{font-size:0.78rem;color:var(--muted);margin-top:0.2rem}
-.ports label{display:flex;align-items:center;gap:0.5rem;margin:0.4rem 0;font-size:0.95rem;color:var(--text)}
-.section{display:none;margin-top:1.2rem}
+  :root {
+    --bg: #0f172a; --sidebar: #111827; --card: #1e293b; --border: #334155;
+    --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --accent-hover: #0284c7;
+    --danger: #ef4444; --input-bg: #0f172a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--text); display: flex; min-height: 100vh; }
+  .sidebar { width: 240px; background: var(--sidebar); border-right: 1px solid var(--border);
+             padding: 1.5rem 1rem; display: flex; flex-direction: column; gap: 0.4rem; flex-shrink: 0; }
+  .brand { font-size: 1.15rem; font-weight: 700; color: var(--accent);
+           padding: 0 0.75rem 1rem 0.75rem; border-bottom: 1px solid var(--border); margin-bottom: 0.75rem; }
+  .brand span { display: block; font-size: 0.78rem; color: var(--muted); font-weight: 400; margin-top: 0.2rem; }
+  .nav-link { display: flex; align-items: center; gap: 0.65rem; padding: 0.65rem 0.85rem;
+              border-radius: 6px; color: var(--text); text-decoration: none; font-size: 0.92rem; font-weight: 500; }
+  .nav-link:hover, .nav-link.active { background: rgba(56, 189, 248, 0.14); color: var(--accent); }
+  .nav-sep { height: 1px; background: var(--border); margin: 0.6rem 0; }
+  .main { flex: 1; padding: 2rem; max-width: 820px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+          padding: 1.4rem 1.6rem; margin-bottom: 1.4rem; }
+  h2, h3 { color: var(--accent); margin-top: 0; }
+  h2 { font-size: 1.25rem; margin-bottom: 1rem; }
+  label { display: block; margin: 0.85rem 0 0.25rem; font-size: 0.88rem; color: var(--muted); }
+  select, input[type=number] { width: 100%; padding: 0.55rem 0.7rem; background: var(--input-bg);
+    border: 1px solid var(--border); border-radius: 6px; color: var(--text); }
+  .row { display: flex; gap: 0.8rem; flex-wrap: wrap; }
+  .row > * { flex: 1; min-width: 140px; }
+  button { margin-top: 1.4rem; padding: 0.65rem 1.3rem; background: var(--accent); color: #0f172a;
+    border: 0; border-radius: 6px; font-weight: 700; cursor: pointer; }
+  .hint { font-size: 0.82rem; color: var(--muted); margin-top: 0.4rem; }
+  .ports label { display: flex; align-items: center; gap: 0.5rem; margin: 0.4rem 0; font-size: 0.95rem; color: var(--text); }
+  .section { display: none; margin-top: 1.2rem; }
 </style>
 </head>
 <body>
+<aside class="sidebar">
+  <div class="brand">Megasat SAT>IP 3<span>Admin</span></div>
+  <a class="nav-link" href="/cgi-bin/index.cgi">Übersicht</a>
+  <a class="nav-link active" href="/cgi-bin/lnb.cgi">LNB / Tuner</a>
+  <a class="nav-link" href="/cgi-bin/scan.cgi">Sendersuchlauf</a>
+  <a class="nav-link" href="/cgi-bin/net.cgi">Netzwerk</a>
+  <a class="nav-link" href="/cgi-bin/update.cgi">Firmware</a>
+  <a class="nav-link" href="/cgi-bin/debug.cgi">Debug</a>
+  <div class="nav-sep"></div>
+  <a class="nav-link" href="http://${CUR_IP}:8080/tv.html" target="_blank">Live-TV (WebTV) ↗</a>
+  <div class="nav-sep"></div>
+  <div class="hint" style="padding:0 0.85rem;">IP: ${CUR_IP:-unbekannt}<br>Kanäle: $CH_CNT</div>
+</aside>
+
+<main class="main">
 <div class="card">
 <h2>LNB / Tuner Konfiguration</h2>
 <div id="saved-banner" style="background:#166534;color:#fff;padding:0.6rem 1rem;border-radius:8px;margin-bottom:1rem;display:none">
@@ -134,7 +172,6 @@ if (location.search.indexOf("saved=1") >= 0) {
 </script>
 <form method="POST" action="/cgi-bin/lnb.cgi" id="f">
 HTMLHEAD
-
 # Mode select (always visible)
 cat << HTML
 <label>Modus</label>
@@ -238,8 +275,8 @@ cat << 'HTMLFOOT'
 
 <button type="submit">Speichern & minisatip neu starten</button>
 </form>
-<p style="margin-top:1.2rem"><a href="/cgi-bin/index.cgi" style="color:var(--accent)">← Zurück</a></p>
 </div>
+</main>
 
 <script>
 function showSection() {

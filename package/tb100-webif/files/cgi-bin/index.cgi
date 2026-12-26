@@ -3,13 +3,6 @@ PATH="/sbin:/usr/sbin:/bin:/usr/bin"
 echo "Content-type: text/html; charset=utf-8"
 echo ""
 
-# Standardwerte
-MODE="dhcp"
-IP=""
-MASK="255.255.255.0"
-GW=""
-[ -f /data/network.conf ] && . /data/network.conf
-
 # Neue LNB-Config laden
 LNB_MODE="single"
 DEFAULT_TUNER=0
@@ -20,10 +13,6 @@ VOLTAGE_BOOST=1
 CUR_IP=$(/sbin/ip addr show eth0 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1)
 CH_CNT=0
 [ -f /data/channels.m3u8 ] && CH_CNT=$(grep -c '^#EXTINF' /data/channels.m3u8 2>/dev/null)
-
-# DHCP/Static selection helpers
-SEL_DHCP=""; SEL_STATIC=""
-[ "$MODE" = "static" ] && SEL_STATIC="selected" || SEL_DHCP="selected"
 
 cat << HTML
 <!DOCTYPE html>
@@ -50,19 +39,14 @@ cat << HTML
               border-radius: 6px; color: var(--text); text-decoration: none; font-size: 0.92rem; font-weight: 500; }
   .nav-link:hover, .nav-link.active { background: rgba(56, 189, 248, 0.14); color: var(--accent); }
   .nav-sep { height: 1px; background: var(--border); margin: 0.6rem 0; }
-  .main { flex: 1; padding: 2rem; max-width: 820px; }
+  .main { flex: 1; padding: 2rem; max-width: 1280px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px;
           padding: 1.4rem 1.6rem; margin-bottom: 1.4rem; }
   h2 { margin: 0 0 1rem 0; font-size: 1.25rem; color: var(--accent); }
-  label { display: block; margin: 0.7rem 0 0.25rem 0; font-size: 0.88rem; color: var(--muted); }
-  select, input[type=text], input[type=number] { width: 100%; padding: 0.55rem 0.7rem;
-    background: var(--input-bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); }
   button, .btn { display: inline-block; margin-top: 1rem; padding: 0.65rem 1.3rem;
     background: var(--accent); color: #0f172a; border: 0; border-radius: 6px;
     font-weight: 700; text-decoration: none; cursor: pointer; }
   .hint { font-size: 0.82rem; color: var(--muted); margin-top: 0.4rem; }
-  pre { background: #0f172a; border: 1px solid var(--border); padding: 0.8rem; border-radius: 6px;
-        font-size: 0.8rem; overflow-x: auto; }
 </style>
 </head>
 <body>
@@ -71,19 +55,38 @@ cat << HTML
   <a class="nav-link active" href="/cgi-bin/index.cgi">Übersicht</a>
   <a class="nav-link" href="/cgi-bin/lnb.cgi">LNB / Tuner</a>
   <a class="nav-link" href="/cgi-bin/scan.cgi">Sendersuchlauf</a>
+  <a class="nav-link" href="/cgi-bin/net.cgi">Netzwerk</a>
   <a class="nav-link" href="/cgi-bin/update.cgi">Firmware</a>
+  <a class="nav-link" href="/cgi-bin/debug.cgi">Debug</a>
+  <div class="nav-sep"></div>
+  <a class="nav-link" href="http://${CUR_IP}:8080/tv.html" target="_blank">Live-TV (WebTV) ↗</a>
   <div class="nav-sep"></div>
   <div class="hint" style="padding:0 0.85rem;">IP: ${CUR_IP:-unbekannt}<br>Kanäle: $CH_CNT</div>
 </aside>
-
 <main class="main">
-  <div class="card">
-    <h2>Status</h2>
-    <p>Aktuelle IP: <b>${CUR_IP:-–}</b></p>
-    <p>LNB-Modus: <b>$LNB_MODE</b></p>
-    <p>Default-Tuner: <b>$DEFAULT_TUNER</b> &nbsp;·&nbsp; Aktive Ports: <b>$ACTIVE_PORTS</b> &nbsp;·&nbsp; Boost: <b>$VOLTAGE_BOOST</b></p>
-    <p>Gespeicherte Kanäle: <b>$CH_CNT</b></p>
-    <a class="btn" href="/cgi-bin/lnb.cgi">LNB / Tuner konfigurieren →</a>
+  <div id="scan-alert" style="display:none;background:rgba(245,158,11,0.15);border:1px solid #f59e0b;color:#fcd34d;padding:0.9rem 1.1rem;border-radius:8px;margin-bottom:1.4rem;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;">
+      <div>
+        <b>🔍 Sendersuchlauf aktiv:</b>
+        <span id="scan-alert-msg" style="margin-left:0.4rem;">Läuft im Hintergrund...</span>
+      </div>
+      <a href="/cgi-bin/scan.cgi" style="color:#38bdf8;font-weight:600;text-decoration:none;white-space:nowrap;">Log öffnen →</a>
+    </div>
+  </div>
+  <div class="card" style="padding:1rem 1.4rem;">
+    <div style="display:flex;flex-wrap:wrap;gap:1.2rem;align-items:center;font-size:0.92rem;">
+      <span>IP: <b>${CUR_IP:-–}</b></span>
+      <span style="color:var(--border);">|</span>
+      <span>LNB: <b>$LNB_MODE</b></span>
+      <span style="color:var(--border);">|</span>
+      <span>Default-Tuner: <b>$DEFAULT_TUNER</b></span>
+      <span style="color:var(--border);">|</span>
+      <span>Aktive Ports: <b>$ACTIVE_PORTS</b></span>
+      <span style="color:var(--border);">|</span>
+      <span>Boost: <b>$VOLTAGE_BOOST</b></span>
+      <span style="color:var(--border);">|</span>
+      <span>Kanäle: <b>$CH_CNT</b></span>
+    </div>
   </div>
 
   <div class="card" id="tuners">
@@ -93,6 +96,7 @@ cat << HTML
     </div>
     <div id="tuner-list" class="hint">Lade Tuner-Daten...</div>
   </div>
+
   <div class="card" id="system">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.6rem;">
       <h2 style="margin:0;">CPU-Auslastung (5 Min.)</h2>
@@ -100,30 +104,6 @@ cat << HTML
     </div>
     <canvas id="cpu-chart" width="760" height="140" style="width:100%;height:140px;background:#0f172a;border:1px solid var(--border);border-radius:6px;display:block;"></canvas>
     <div id="sys-meta" class="hint" style="margin-top:0.5rem;">Load Average: – &nbsp;·&nbsp; RAM frei: –</div>
-  </div>
-  <div class="card" id="network">
-    <h2>Netzwerkkonfiguration</h2>
-    <form action="/cgi-bin/net.cgi" method="post">
-      <label>Modus:</label>
-      <select name="mode">
-        <option value="dhcp" $SEL_DHCP>DHCP (Automatisch)</option>
-        <option value="static" $SEL_STATIC>Statische IP-Adresse</option>
-      </select>
-      <label>IP-Adresse (bei Statisch):</label>
-      <input type="text" name="ip" value="$IP" placeholder="192.168.1.60">
-      <label>Subnetzmaske:</label>
-      <input type="text" name="mask" value="${MASK:-255.255.255.0}">
-      <label>Gateway:</label>
-      <input type="text" name="gw" value="$GW" placeholder="192.168.1.1">
-      <button type="submit">Netzwerk speichern & anwenden</button>
-    </form>
-  </div>
-
-  <div class="card" id="firmware">
-    <h2>Firmware-Update (A/B Dual-Boot)</h2>
-    <pre>$(/usr/sbin/tb100-fwtool --print 2>/dev/null)</pre>
-    <p class="hint">Wechsle zur Update-Seite, um ein neues <code>uImage</code> hochzuladen und zu flashen.</p>
-    <a href="/cgi-bin/update.cgi" class="btn" style="background:var(--danger);color:#fff;">Firmware-Update öffnen →</a>
   </div>
 </main>
 <script>
@@ -141,20 +121,26 @@ function updateTuners() {
       var rows = '';
 
       for (var i = 0; i < count; i++) {
-        // Nur physisch vorhandene Tuner anzeigen (ab Index 8 ist ad_type leer/0)
         var type = data.ad_type[i];
         if (!type || type === 0 || type === '') continue;
 
         var enabled = data.ad_enabled ? data.ad_enabled[i] : 1;
-        var sys = data.ad_sys ? data.ad_sys[i] : '-';
-        var freq = data.ad_freq ? data.ad_freq[i] : 0;
-        var pol = data.ad_pol ? (data.ad_pol[i] === 1 ? 'V' : (data.ad_pol[i] === 2 ? 'H' : '')) : '';
-        var str = data.ad_strength ? Math.round((data.ad_strength[i] / 255) * 100) : 0;
-        var snr = data.ad_snr ? Math.round((data.ad_snr[i] / 255) * 100) : 0;
-        var pids = data.ad_pids ? data.ad_pids[i] : '';
+        var rawSys = data.ad_sys ? data.ad_sys[i] : '-';
+        var sysMap = { '0': 'Bereit', '5': 'DVB-S', '6': 'DVB-S2', '1': 'DVB-C', '3': 'DVB-T', '16': 'DVB-T2' };
+        var sys = sysMap[String(rawSys)] || String(rawSys).toUpperCase();
 
-        var isDisabled = enabled === 0 || sys === 'disabled';
-        var freqText = freq > 0 ? Math.round(freq / 1000) + ' MHz ' + pol : '–';
+        var freq = data.ad_freq ? Number(data.ad_freq[i]) : 0;
+        if (freq > 100000) freq = Math.round(freq / 1000); // Falls kHz geliefert wird
+        var pol = data.ad_pol ? (data.ad_pol[i] === 1 ? 'V' : (data.ad_pol[i] === 2 ? 'H' : '')) : '';
+
+        var rawStr = data.ad_strength ? Number(data.ad_strength[i]) : 0;
+        var rawSnr = data.ad_snr ? Number(data.ad_snr[i]) : 0;
+        var str = rawStr > 100 ? Math.round((rawStr / 255) * 100) : Math.round(rawStr);
+        var snr = rawSnr > 100 ? Math.round((rawSnr / 255) * 100) : Math.round(rawSnr);
+
+        var pids = data.ad_pids ? data.ad_pids[i] : '';
+        var isDisabled = enabled === 0 || rawSys === 'disabled';
+        var freqText = freq > 0 ? freq + ' MHz ' + pol : '–';
         var statusColor = isDisabled ? 'var(--muted)' : 'var(--text)';
 
         rows += '<tr style="border-bottom:1px solid rgba(51,65,85,0.5);color:' + statusColor + ';">' +
@@ -188,8 +174,9 @@ function updateTuners() {
 
 updateTuners();
 setInterval(updateTuners, 5000);
+
 var cpuHistory = [];
-var maxPoints = 60; // 60 Punkte * 5 Sek. = 5 Minuten
+var maxPoints = 60;
 var lastTotal = 0;
 var lastBusy = 0;
 
@@ -208,11 +195,10 @@ function drawCpuChart() {
 
   ctx.clearRect(0, 0, w, h);
 
-  // Horizontale Hilfslinien (0%, 50%, 100%)
   ctx.font = '11px sans-serif';
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
-  var levels =[0, 50, 100];
+  var levels = new Array(0, 50, 100);
   for (var j = 0; j < levels.length; j++) {
     var val = levels[j];
     var y = padTop + plotH - (val / 100) * plotH;
@@ -227,7 +213,6 @@ function drawCpuChart() {
     ctx.fillText(val + '%', padLeft - 6, y);
   }
 
-  // Zeitachse unten beschriften
   ctx.textAlign = 'left';
   ctx.fillText('-5 Min.', padLeft, h - 7);
   ctx.textAlign = 'right';
@@ -235,7 +220,6 @@ function drawCpuChart() {
 
   if (cpuHistory.length < 2) return;
 
-  // Fläche unter der Kurve füllen
   ctx.beginPath();
   for (var i = 0; i < cpuHistory.length; i++) {
     var x = padLeft + (i / (maxPoints - 1)) * plotW;
@@ -250,7 +234,6 @@ function drawCpuChart() {
   ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
   ctx.fill();
 
-  // Linie zeichnen
   ctx.beginPath();
   for (var k = 0; k < cpuHistory.length; k++) {
     var lx = padLeft + (k / (maxPoints - 1)) * plotW;
@@ -296,8 +279,33 @@ function updateCpu() {
 }
 
 updateCpu();
-setTimeout(updateCpu, 1000); // Nach 1 Sek. ersten Messpunkt berechnen
-setInterval(updateCpu, 5000); // Danach alle 5 Sek. aktualisieren
+setTimeout(updateCpu, 1000);
+setInterval(updateCpu, 5000);
+function checkScanStatus() {
+  fetch('/cgi-bin/scan.cgi?log=1')
+    .then(function(res) { return res.text(); })
+    .then(function(txt) {
+      var nl = txt.indexOf('\n');
+      if (nl === -1) return;
+      var statusLine = txt.substring(0, nl).trim();
+      var logLines = txt.substring(nl + 1).trim().split('\n');
+      var lastLine = logLines.length > 0 ? logLines[logLines.length - 1] : '';
+
+      var box = document.getElementById('scan-alert');
+      var msg = document.getElementById('scan-alert-msg');
+      if (!box || !msg) return;
+
+      if (statusLine === 'STATUS=1') {
+        box.style.display = 'block';
+        msg.textContent = lastLine || 'Suchlauf läuft im Hintergrund...';
+      } else {
+        box.style.display = 'none';
+      }
+    });
+}
+
+checkScanStatus();
+setInterval(checkScanStatus, 3000);
 </script>
 </body>
 </html>
