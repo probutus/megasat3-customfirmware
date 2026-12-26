@@ -93,7 +93,14 @@ cat << HTML
     </div>
     <div id="tuner-list" class="hint">Lade Tuner-Daten...</div>
   </div>
-
+  <div class="card" id="system">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.6rem;">
+      <h2 style="margin:0;">CPU-Auslastung (5 Min.)</h2>
+      <span id="cpu-text" class="hint" style="margin:0;color:var(--text);font-weight:600;">Lade...</span>
+    </div>
+    <canvas id="cpu-chart" width="760" height="140" style="width:100%;height:140px;background:#0f172a;border:1px solid var(--border);border-radius:6px;display:block;"></canvas>
+    <div id="sys-meta" class="hint" style="margin-top:0.5rem;">Load Average: – &nbsp;·&nbsp; RAM frei: –</div>
+  </div>
   <div class="card" id="network">
     <h2>Netzwerkkonfiguration</h2>
     <form action="/cgi-bin/net.cgi" method="post">
@@ -131,21 +138,13 @@ function updateTuners() {
     })
     .then(function(data) {
       var count = data.ad_type ? data.ad_type.length : 0;
-      if (count === 0) {
-        container.innerHTML = 'Keine aktiven Tuner gefunden.';
-        return;
-      }
-
-      var html = '<table style="width:100%;border-collapse:collapse;font-size:0.88rem;text-align:left;">' +
-        '<thead><tr style="border-bottom:1px solid var(--border);color:var(--muted);">' +
-        '<th style="padding:0.4rem;">Tuner</th>' +
-        '<th style="padding:0.4rem;">System</th>' +
-        '<th style="padding:0.4rem;">Frequenz</th>' +
-        '<th style="padding:0.4rem;">Signal (STR / SNR)</th>' +
-        '<th style="padding:0.4rem;">Streams</th>' +
-        '</tr></thead><tbody>';
+      var rows = '';
 
       for (var i = 0; i < count; i++) {
+        // Nur physisch vorhandene Tuner anzeigen (ab Index 8 ist ad_type leer/0)
+        var type = data.ad_type[i];
+        if (!type || type === 0 || type === '') continue;
+
         var enabled = data.ad_enabled ? data.ad_enabled[i] : 1;
         var sys = data.ad_sys ? data.ad_sys[i] : '-';
         var freq = data.ad_freq ? data.ad_freq[i] : 0;
@@ -158,7 +157,7 @@ function updateTuners() {
         var freqText = freq > 0 ? Math.round(freq / 1000) + ' MHz ' + pol : '–';
         var statusColor = isDisabled ? 'var(--muted)' : 'var(--text)';
 
-        html += '<tr style="border-bottom:1px solid rgba(51,65,85,0.5);color:' + statusColor + ';">' +
+        rows += '<tr style="border-bottom:1px solid rgba(51,65,85,0.5);color:' + statusColor + ';">' +
           '<td style="padding:0.45rem;"><b>#' + i + '</b></td>' +
           '<td style="padding:0.45rem;">' + (isDisabled ? 'Deaktiviert' : String(sys).toUpperCase()) + '</td>' +
           '<td style="padding:0.45rem;">' + freqText + '</td>' +
@@ -168,8 +167,19 @@ function updateTuners() {
           '</td></tr>';
       }
 
-      html += '</tbody></table>';
-      container.innerHTML = html;
+      if (!rows) {
+        container.innerHTML = 'Keine aktiven Tuner gefunden.';
+        return;
+      }
+
+      container.innerHTML = '<table style="width:100%;border-collapse:collapse;font-size:0.88rem;text-align:left;">' +
+        '<thead><tr style="border-bottom:1px solid var(--border);color:var(--muted);">' +
+        '<th style="padding:0.4rem;">Tuner</th>' +
+        '<th style="padding:0.4rem;">System</th>' +
+        '<th style="padding:0.4rem;">Frequenz</th>' +
+        '<th style="padding:0.4rem;">Signal (STR / SNR)</th>' +
+        '<th style="padding:0.4rem;">Streams</th>' +
+        '</tr></thead><tbody>' + rows + '</tbody></table>';
     })
     .catch(function(err) {
       container.innerHTML = '<span style="color:var(--danger);">Fehler beim Laden von Port 8080 (' + err.message + '). Läuft minisatip?</span>';
@@ -178,6 +188,116 @@ function updateTuners() {
 
 updateTuners();
 setInterval(updateTuners, 5000);
+var cpuHistory = [];
+var maxPoints = 60; // 60 Punkte * 5 Sek. = 5 Minuten
+var lastTotal = 0;
+var lastBusy = 0;
+
+function drawCpuChart() {
+  var canvas = document.getElementById('cpu-chart');
+  if (!canvas) return;
+  var ctx = canvas.getContext('2d');
+  var w = canvas.width;
+  var h = canvas.height;
+  var padLeft = 36;
+  var padRight = 10;
+  var padTop = 12;
+  var padBot = 18;
+  var plotW = w - padLeft - padRight;
+  var plotH = h - padTop - padBot;
+
+  ctx.clearRect(0, 0, w, h);
+
+  // Horizontale Hilfslinien (0%, 50%, 100%)
+  ctx.font = '11px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  var levels =[0, 50, 100];
+  for (var j = 0; j < levels.length; j++) {
+    var val = levels[j];
+    var y = padTop + plotH - (val / 100) * plotH;
+    ctx.strokeStyle = 'rgba(51, 65, 85, 0.7)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padLeft, y);
+    ctx.lineTo(w - padRight, y);
+    ctx.stroke();
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText(val + '%', padLeft - 6, y);
+  }
+
+  // Zeitachse unten beschriften
+  ctx.textAlign = 'left';
+  ctx.fillText('-5 Min.', padLeft, h - 7);
+  ctx.textAlign = 'right';
+  ctx.fillText('Jetzt', w - padRight, h - 7);
+
+  if (cpuHistory.length < 2) return;
+
+  // Fläche unter der Kurve füllen
+  ctx.beginPath();
+  for (var i = 0; i < cpuHistory.length; i++) {
+    var x = padLeft + (i / (maxPoints - 1)) * plotW;
+    var yVal = padTop + plotH - (cpuHistory[i] / 100) * plotH;
+    if (i === 0) ctx.moveTo(x, yVal);
+    else ctx.lineTo(x, yVal);
+  }
+  var lastX = padLeft + ((cpuHistory.length - 1) / (maxPoints - 1)) * plotW;
+  ctx.lineTo(lastX, padTop + plotH);
+  ctx.lineTo(padLeft, padTop + plotH);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
+  ctx.fill();
+
+  // Linie zeichnen
+  ctx.beginPath();
+  for (var k = 0; k < cpuHistory.length; k++) {
+    var lx = padLeft + (k / (maxPoints - 1)) * plotW;
+    var ly = padTop + plotH - (cpuHistory[k] / 100) * plotH;
+    if (k === 0) ctx.moveTo(lx, ly);
+    else ctx.lineTo(lx, ly);
+  }
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+function updateCpu() {
+  fetch('/cgi-bin/sysinfo.cgi')
+    .then(function(res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    })
+    .then(function(d) {
+      if (lastTotal > 0 && d.total > lastTotal) {
+        var diffTotal = d.total - lastTotal;
+        var diffBusy = d.busy - lastBusy;
+        var pct = Math.max(0, Math.min(100, Math.round((diffBusy / diffTotal) * 100)));
+
+        cpuHistory.push(pct);
+        if (cpuHistory.length > maxPoints) cpuHistory.shift();
+
+        document.getElementById('cpu-text').textContent = pct + ' %';
+        drawCpuChart();
+      }
+      lastTotal = d.total;
+      lastBusy = d.busy;
+
+      var memFreeMB = Math.round(d.mem_avail / 1024);
+      var memTotMB = Math.round(d.mem_total / 1024);
+      document.getElementById('sys-meta').innerHTML =
+        'Load Average: <b>' + d.load1 + '</b> (1m) / <b>' + d.load5 + '</b> (5m) &nbsp;·&nbsp; ' +
+        'RAM frei: <b>' + memFreeMB + ' / ' + memTotMB + ' MB</b>';
+    })
+    .catch(function() {
+      document.getElementById('cpu-text').textContent = 'Fehler';
+    });
+}
+
+updateCpu();
+setTimeout(updateCpu, 1000); // Nach 1 Sek. ersten Messpunkt berechnen
+setInterval(updateCpu, 5000); // Danach alle 5 Sek. aktualisieren
 </script>
 </body>
 </html>
