@@ -359,8 +359,9 @@ static int config_dis(struct mxl *state, u32 id)
 
 	BUILD_HYDRA_CMD(MXL_HYDRA_DISEQC_CFG_MSG_CMD,
 			MXL_CMD_WRITE, cmdSize, &diseqcMsg, cmdBuff);
+	ret = send_command(state, cmdSize + MXL_HYDRA_CMD_HEADER_SIZE, &cmdBuff[0]);
         pr_info("mxl5xx_config_dis: id=%u ret=%d\n", id, ret);
-	return send_command(state, cmdSize + MXL_HYDRA_CMD_HEADER_SIZE, &cmdBuff[0]);
+        return ret;
 }
 
 static int send_master_cmd(struct dvb_frontend *fe,
@@ -1315,7 +1316,7 @@ int mxl5xx_diseqc_cmd(struct dvb_frontend *fe, u32 tuner,
 	memset(&diseqcSendMsg, 0, sizeof(diseqcSendMsg));
 	diseqcSendMsg.diseqcId = tuner;
 	diseqcSendMsg.msgLength = cmd->msg_len;
-	diseqcSendMsg.toneBurst = 1;
+	diseqcSendMsg.toneBurst = 0;
 	memcpy(diseqcSendMsg.diseqcMsg, cmd->msg, cmd->msg_len);
 
 	BUILD_HYDRA_CMD(MXL_HYDRA_DISEQC_MSG_CMD,

@@ -1,6 +1,5 @@
 #!/bin/sh
-echo "Content-type: text/html; charset=utf-8"
-echo ""
+PATH="/sbin:/usr/sbin:/bin:/usr/bin"
 
 if [ "$REQUEST_METHOD" = "POST" ]; then
   POST_DATA=$(dd bs=1 count="${CONTENT_LENGTH:-0}" 2>/dev/null)
@@ -8,19 +7,16 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
 
   SAT1=$(urldecode "$(echo "$POST_DATA" | tr '&' '\n' | sed -n 's/^sat1=//p')")
   SAT2=$(urldecode "$(echo "$POST_DATA" | tr '&' '\n' | sed -n 's/^sat2=//p')")
-  SAT3=$(urldecode "$(echo "$POST_DATA" | tr '&' '\n' | sed -n 's/^sat3=//p')")
-  SAT4=$(urldecode "$(echo "$POST_DATA" | tr '&' '\n' | sed -n 's/^sat4=//p')")
 
   mkdir -p /data
   cat << CONF > /data/sat.conf
 SAT1="${SAT1:-none}"
 SAT2="${SAT2:-none}"
-SAT3="${SAT3:-none}"
-SAT4="${SAT4:-none}"
 CONF
   sync
 
   if ! pidof tb100_scan >/dev/null 2>&1; then
+    echo "Initialisiere Suchlauf..." > /tmp/scan.log
     (
       exec </dev/null >/tmp/scan.log 2>&1
       echo "Satelliten-Konfiguration in /data/sat.conf gespeichert."
@@ -36,6 +32,17 @@ CONF
 
       rm -f /tmp/scan_src_*.m3u8
       TOTAL=0
+
+      SCAN_ADAPTER=0
+      if [ -f /data/lnb.conf ]; then
+        . /data/lnb.conf
+        if   [ $((ACTIVE_PORTS & 1)) -ne 0 ]; then SCAN_ADAPTER=0
+        elif [ $((ACTIVE_PORTS & 2)) -ne 0 ]; then SCAN_ADAPTER=1
+        elif [ $((ACTIVE_PORTS & 4)) -ne 0 ]; then SCAN_ADAPTER=2
+        elif [ $((ACTIVE_PORTS & 8)) -ne 0 ]; then SCAN_ADAPTER=3
+        else SCAN_ADAPTER=${DEFAULT_TUNER:-0}
+        fi
+      fi
 
       scan_port() {
         SRC="$1"
@@ -55,7 +62,7 @@ CONF
 
         echo "=========================================="
         echo "Scanne Port $SRC ($SAT) ab $FREQ MHz $POL..."
-        /usr/bin/tb100_scan -a 3 -s "$SRC" -f "$FREQ" -p "$POL" -r "$SR" -m "$MSYS" -i "$HOST_IP" -o "/tmp/scan_src_${SRC}.m3u8"
+        /usr/bin/tb100_scan -a "$SCAN_ADAPTER" -s "$SRC" -f "$FREQ" -p "$POL" -r "$SR" -m "$MSYS" -i "$HOST_IP" -o "/tmp/scan_src_${SRC}.m3u8"
         if [ -f "/tmp/scan_src_${SRC}.m3u8" ]; then
           CNT=$(grep -c '^#EXTINF' "/tmp/scan_src_${SRC}.m3u8" 2>/dev/null)
           TOTAL=$((TOTAL + CNT))
@@ -64,8 +71,6 @@ CONF
 
       scan_port 1 "$SAT1"
       scan_port 2 "$SAT2"
-      scan_port 3 "$SAT3"
-      scan_port 4 "$SAT4"
 
       if [ "$TOTAL" -gt 0 ]; then
         echo "#EXTM3U" > /data/channels.m3u8.new
@@ -89,67 +94,6 @@ CONF
   fi
 fi
 
-DONE=0
-grep -q "Starte minisatip wieder" /tmp/scan.log 2>/dev/null && DONE=1
-
-cat << HTML
-<!DOCTYPE html>
-<html lang="de">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-$([ "$DONE" -eq 0 ] && echo '<meta http-equiv="refresh" content="3;url=/cgi-bin/scan_run.cgi">')
-<title>Suchlauf läuft – Megasat SAT&gt;IP 3</title>
-<style>
-  body {
-    margin: 0;
-    padding: 2rem;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: #0f172a;
-    color: #f1f5f9;
-  }
-  .card {
-    max-width: 820px;
-    margin: 0 auto;
-    background: #1e293b;
-    border: 1px solid #334155;
-    padding: 1.5rem;
-    border-radius: 10px;
-  }
-  h1 { font-size: 1.3rem; margin-top: 0; color: #38bdf8; }
-  pre {
-    background: #0f172a;
-    border: 1px solid #334155;
-    padding: 1rem;
-    border-radius: 6px;
-    font-size: 0.84rem;
-    color: #cbd5e1;
-    max-height: 460px;
-    overflow-y: auto;
-    white-space: pre-wrap;
-  }
-  .btn {
-    display: inline-block;
-    margin-top: 1rem;
-    margin-right: 0.7rem;
-    padding: 0.65rem 1.2rem;
-    background: #38bdf8;
-    color: #0f172a;
-    text-decoration: none;
-    border-radius: 6px;
-    font-weight: 700;
-  }
-</style>
-</head>
-<body>
-<div class="card">
-  <h1>$([ "$DONE" -eq 1 ] && echo "Sendersuchlauf abgeschlossen" || echo "Sendersuchlauf l&auml;uft...")</h1>
-  <pre>$([ -f /tmp/scan.log ] && cat /tmp/scan.log || echo "Initialisiere Suchlauf...")</pre>
-  <div>
-    <a class="btn" href="/cgi-bin/scan.cgi">&larr; Zur&uuml;ck zum Suchlauf</a>
-    <a class="btn" href="#" onclick="location.href='http://'+location.hostname+':8080/tv.html'; return false;">&#128250; Live-TV &ouml;ffnen</a>
-  </div>
-</div>
-</body>
-</html>
-HTML
+echo "Status: 302 Found"
+echo "Location: /cgi-bin/scan.cgi"
+echo ""

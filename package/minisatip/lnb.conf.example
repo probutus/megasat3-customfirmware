@@ -1,0 +1,27 @@
+# /data/lnb.conf
+# Wird von lnb.cgi geschrieben und von S90minisatip gelesen
+
+# single | minidiseqc | quattro
+LNB_MODE="single"
+
+# 0=RFIN4, 1=RFIN3, 2=RFIN2, 3=RFIN1
+DEFAULT_TUNER=0
+
+# Bitmaske: Bit0=Tuner0/RFIN4 ... Bit3=Tuner3/RFIN1
+# 0 = nur DEFAULT_TUNER verwenden
+ACTIVE_PORTS=0
+
+# 1 = A8297 Boost (+1V), 0 = normal
+VOLTAGE_BOOST=1
+
+# Nur für LNB_MODE=quattro relevant
+# Rollen: HH VH HL VL none
+# SAT: A B
+RF1_ROLE="HL"
+RF1_SAT="A"
+RF2_ROLE="VL"
+RF2_SAT="A"
+RF3_ROLE="HH"
+RF3_SAT="A"
+RF4_ROLE="VH"
+RF4_SAT="A"

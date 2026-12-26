@@ -15,46 +15,11 @@
 #include <linux/interrupt.h>
 #include <linux/workqueue.h>
 #include <linux/firmware.h>
+#include <linux/gpio.h> 
 #include "dvb_frontend.h"
 #include "tb100_mxl5xx.h"
+#include "tb100_allegro.h"
 #include "mxl5xx_defs.h"
-
-/* Exakte Struct-Layouts passend zu create_fe.c */
-struct tb100_gpio_desc {
-	int gpio;
-	int active_low;
-	u32 delay_ms;
-	u32 postdelay_ms;
-};
-
-struct a8297_tctrl {
-	u32 index;
-	u32 channel;
-	struct i2c_client *client;
-	void *parent;
-};
-
-struct a8297_dev {
-	struct i2c_client *client;
-	u32 lnb_index;
-	struct mutex lock;
-	int irq_enabled;
-	struct tb100_gpio_desc rst_gpio;
-	struct tb100_gpio_desc en_gpio;
-	int irq_gpio;
-	struct work_struct fault_work;
-	u32 work_pad;
-	int fault_pending;
-	u8 reg_ctrl_shadow;
-	u8 has_rst;
-	u8 has_en;
-	u8 pad57;
-	struct a8297_tctrl tctrl1;
-	struct a8297_tctrl tctrl2;
-	u32 voltage_boost;
-	struct dentry *debugfs_dir;
-	struct list_head list;
-};
 
 struct hydra_dev_cfg {
 	u32 reserved0;      /* +0x00 */
@@ -74,6 +39,9 @@ struct lnb_conf_state {
 	u32 mode;           /* 0=Quattro, 1=Quad, 2=Unicable/DiSEqC, 3=Single */
 	u32 rfin[4];        /* Zuordnung / Band-Maske für Tuner 0..3 */
 	u32 diseqc_only;
+	u32 voltage_boost;
+	u32 default_tuner;
+	u32 active_ports;
 };
 
 #define MAX_HYDRA_DEVS 4
@@ -151,133 +119,190 @@ static int a8297_write_ctrl(struct a8297_dev *dev, u8 val)
 
 static int a8297_write_reg1(struct a8297_dev *dev, u8 val)
 {
-        u8 buf[2] = { 0x01, val };
-        struct i2c_msg msg = {
-                .addr = dev->client->addr,
-                .flags = 0,
-                .len = 2,
-                .buf = buf,
-        };
-        int ret = i2c_transfer(dev->client->adapter, &msg, 1);
+	u8 buf[2] = { 0x01, val };
+	struct i2c_msg msg = {
+		.addr = dev->client->addr,
+		.flags = 0,
+		.len = 2,
+		.buf = buf,
+	};
+	int ret = i2c_transfer(dev->client->adapter, &msg, 1);
 
-        if (ret == 1)
-                return 0;
-        dev_err(&dev->client->dev, "a8297 reg1 i2c write failed: %d\n", ret);
-        return -EIO;
+	if (ret == 1) {
+		dev->reg_tone_shadow = val;
+		return 0;
+	}
+	dev_err(&dev->client->dev, "a8297 reg1 i2c write failed: %d\n", ret);
+	return -EIO;
 }
 
 static int a8297_read_regs(struct a8297_dev *dev, u8 *r0, u8 *r1)
 {
-        u8 val = 0;
-        struct i2c_msg msg = {
-                .addr = dev->client->addr,
-                .flags = I2C_M_RD,
-                .len = 1,
-                .buf = &val,
-        };
-        int ret;
-
-        if (!dev || !dev->client)
-                return -ENODEV;
-
-        ret = i2c_transfer(dev->client->adapter, &msg, 1);
-        if (ret != 1) {
-                dev_err(&dev->client->dev,
-                        "a8297 1-byte i2c read failed (addr=0x%02x, ret=%d)\n",
-                        dev->client->addr, ret);
-                return (ret < 0) ? ret : -EIO;
-        }
-
-        if (r0)
-                *r0 = val;
-        if (r1)
-                *r1 = 0;
-        return 0;
-}
-
-static int a8297_verify_ok(struct a8297_tctrl *tctrl)
-{
-        struct a8297_dev *dev;
-        u8 r0 = 0, r1 = 0;
-        u8 fault_mask;
-        int ret;
-
-        if (!tctrl || !tctrl->parent)
-                return 0;
-
-        dev = tctrl->parent;
-        mutex_lock(&dev->lock);
-        ret = a8297_read_regs(dev, &r0, &r1);
-        mutex_unlock(&dev->lock);
-        if (ret)
-                return ret;
-
-        fault_mask = (tctrl->channel == 0) ? 0x08 : 0x80;
-        if (r0 & fault_mask) {
-                dev_err(&dev->client->dev,
-                        "a8297 ch %u overcurrent/thermal fault (r0=0x%02x)\n",
-                        tctrl->channel, r0);
-                return -EIO;
-        }
-
-        return 0;
-}
-
-static int a8297_set_voltage_hw(struct a8297_tctrl *tctrl, fe_sec_voltage_t volt)
-{
-	struct a8297_dev *dev;
-	u8 val, vbits;
+	static const u8 reg_addr0 = 0x00;
+	static const u8 reg_addr1 = 0x01;
+	static u8 val0, val1;
 	int ret;
 
-        if (!tctrl || !tctrl->parent) {
-            pr_err("tb100_hydra: a8297_set_voltage_hw: tctrl not bound (check A8297 I2C probe)!\n");
-            return -ENODEV;
-        }
+	if (!dev || !dev->client)
+		return -ENODEV;
 
-	dev = tctrl->parent;
-	mutex_lock(&dev->lock);
-
-	/* Allegro A8297 Spannungs-Bits:
-	 * Kanal 0 (tctrl1): Bits [3:0] (Bit 3 = Enable, Bits [2:0] = VSEL)
-	 * Kanal 1 (tctrl2): Bits [7:4] (Bit 7 = Enable, Bits [6:4] = VSEL)
-	 * 13V = 0x4 (bzw. 0x6 mit Boost), 18V = 0x0 (bzw. 0x2 mit Boost)
-	 */
-	val = dev->reg_ctrl_shadow;
-	if (volt == SEC_VOLTAGE_OFF) {
-		if (tctrl->channel == 0)
-			val &= ~0x08;
-		else
-			val &= ~0x80;
-	} else {
-		if (volt == SEC_VOLTAGE_13)
-			vbits = dev->voltage_boost ? 0x06 : 0x04;
-		else
-			vbits = dev->voltage_boost ? 0x02 : 0x00;
-
-		if (tctrl->channel == 0)
-			val = (val & 0xf0) | 0x08 | vbits;
-		else
-			val = (val & 0x0f) | 0x80 | (vbits << 4);
+	/* 1. Register-Adresse 0x00 schreiben (1 Byte) + STOP */
+	ret = i2c_master_send(dev->client, &reg_addr0, 1);
+	if (ret != 1) {
+		dev_err(&dev->client->dev, "a8297 reg0 write addr failed: %d\n", ret);
+		return (ret < 0) ? ret : -EIO;
 	}
 
-	ret = a8297_write_ctrl(dev, val);
-        if (!ret) {
-                u8 r1 = 0;
-                if (val & 0x08)
-                        r1 |= 0x01; /* TONE1 Gate aktivieren */
-                if (val & 0x80)
-                        r1 |= 0x10; /* TONE2 Gate aktivieren */
-                a8297_write_reg1(dev, r1);
-        }
-	mutex_unlock(&dev->lock);
+	/* 2. Status-Register 0 direkt lesen (1 Byte) + STOP */
+	ret = i2c_master_recv(dev->client, &val0, 1);
+	if (ret != 1) {
+		dev_err(&dev->client->dev, "a8297 reg0 read data failed: %d\n", ret);
+		return (ret < 0) ? ret : -EIO;
+	}
 
-	/* 150 ms Wartezeit für Spannungsrampe des A8297 */
-	if (!ret && volt != SEC_VOLTAGE_OFF)
-		msleep(150);
+	/* 3. Register-Adresse 0x01 schreiben (1 Byte) + STOP */
+	ret = i2c_master_send(dev->client, &reg_addr1, 1);
+	if (ret != 1) {
+		dev_err(&dev->client->dev, "a8297 reg1 write addr failed: %d\n", ret);
+		return (ret < 0) ? ret : -EIO;
+	}
 
-	return ret;
+	/* 4. Status-Register 1 direkt lesen (1 Byte) + STOP */
+	ret = i2c_master_recv(dev->client, &val1, 1);
+	if (ret != 1) {
+		dev_err(&dev->client->dev, "a8297 reg1 read data failed: %d\n", ret);
+		return (ret < 0) ? ret : -EIO;
+	}
+
+	if (r0)
+		*r0 = val0;
+	if (r1)
+		*r1 = val1;
+
+	return 0;
 }
 
+static void a8297_ensure_awake(struct a8297_dev *dev)
+{
+	u8 dummy0 = 0, dummy1 = 0;
+	int want_en = dev->en_gpio.active_low ? 0 : 1;   /* bei act_low=0 -> 1 (EIN) */
+	int want_rst = dev->rst_gpio.active_low ? 1 : 0; /* bei act_low=1 -> 1 (Reset frei!) */
+
+	if (dev->awake_done &&
+	    (!dev->has_en || gpio_get_value(dev->en_gpio.gpio) == want_en) &&
+	    (!dev->has_rst || gpio_get_value(dev->rst_gpio.gpio) == want_rst))
+		return;
+
+	pr_info("a8297_wakeup: addr=0x%02x setting EN(%d)->%d, RST(%d)->%d\n",
+		dev->client ? dev->client->addr : 0,
+		dev->en_gpio.gpio, want_en,
+		dev->rst_gpio.gpio, want_rst);
+
+	/* 1. Enable aktivieren (1) */
+	if (dev->has_en && gpio_is_valid(dev->en_gpio.gpio)) {
+		gpio_set_value(dev->en_gpio.gpio, want_en);
+		msleep(dev->en_gpio.postdelay_ms ? dev->en_gpio.postdelay_ms : 10);
+	}
+
+	/* 2. Reset freigeben (1) */
+	if (dev->has_rst && gpio_is_valid(dev->rst_gpio.gpio)) {
+		gpio_set_value(dev->rst_gpio.gpio, want_rst);
+		msleep(dev->rst_gpio.postdelay_ms ? dev->rst_gpio.postdelay_ms : 10);
+	}
+
+	dev->awake_done = 1;
+
+	a8297_read_regs(dev, &dummy0, &dummy1);
+	pr_info("a8297_wakeup: addr=0x%02x dummy read -> r0=0x%02x, r1=0x%02x\n",
+		dev->client ? dev->client->addr : 0, dummy0, dummy1);
+}
+
+static void a8297_sleep_if_idle(struct a8297_dev *dev)
+{
+	int off_en = dev->en_gpio.active_low ? 1 : 0;   /* bei act_low=0 -> 0 (AUS) */
+	int off_rst = dev->rst_gpio.active_low ? 0 : 1; /* bei act_low=1 -> 0 (Reset aktiv!) */
+
+	if (!dev->awake_done)
+		return;
+
+	if ((dev->reg_ctrl_shadow & 0x88) != 0)
+		return;
+
+	pr_info("a8297_sleep: addr=0x%02x putting chip to sleep\n",
+		dev->client ? dev->client->addr : 0);
+
+	if (dev->has_rst && gpio_is_valid(dev->rst_gpio.gpio))
+		gpio_set_value(dev->rst_gpio.gpio, off_rst);
+
+	if (dev->has_en && gpio_is_valid(dev->en_gpio.gpio))
+		gpio_set_value(dev->en_gpio.gpio, off_en);
+
+	dev->reg_ctrl_shadow = 0;
+	dev->reg_tone_shadow = 0;
+	dev->awake_done = 0;
+}
+
+static int a8297_verify_ok(struct a8297_tctrl *tctrl, bool wait_tone_idle)
+{
+	struct a8297_dev *dev;
+	u8 r0 = 0, r1 = 0;
+	u8 ch, volt_mask, tone_mask;
+	int retry, ret = 0;
+
+	if (!tctrl || !tctrl->parent)
+		return 0;
+
+	dev = tctrl->parent;
+	ch = tctrl->channel & 1;
+
+	volt_mask = (1 << ch) | (1 << (ch + 4));
+	tone_mask = (1 << (ch + 2));
+
+	/* 1. Einmaliger Dummy-Read zum Löschen eventueller Einschalt-Latches */
+	mutex_lock(&dev->lock);
+	a8297_read_regs(dev, &r0, &r1);
+	mutex_unlock(&dev->lock);
+	pr_info("a8297_verify: LNB%u (ch=%u) dummy read -> r0=0x%02x, r1=0x%02x (volt_mask=0x%02x, tone_mask=0x%02x)\n",
+		ch + 1, ch, r0, r1, volt_mask, tone_mask);
+	msleep(10);
+
+	/* 2. Live-Status prüfen (bis zu 30x = 600ms für Kaltstart-Rampe von 0V auf 18V) */
+	for (retry = 0; retry < 35; retry++) {
+		mutex_lock(&dev->lock);
+		ret = a8297_read_regs(dev, &r0, &r1);
+		mutex_unlock(&dev->lock);
+		if (ret)
+			return ret;
+
+		pr_info("a8297_verify: LNB%u (ch=%u) try=%d -> r0=0x%02x, r1=0x%02x\n",
+			ch + 1, ch, retry, r0, r1);
+
+		if (r0 & volt_mask) {
+			if (retry < 30) {
+				msleep(20);
+				continue;
+			}
+			dev_err(&dev->client->dev,
+				"a8297 LNB%u (ch %u) voltage fault (r0=0x%02x, mask=0x%02x)\n",
+				ch + 1, ch, r0, volt_mask);
+			return -EIO;
+		}
+
+		if (wait_tone_idle && (r1 & tone_mask)) {
+			msleep(10);
+			continue;
+		}
+
+		pr_info("a8297_verify: LNB%u (ch=%u) OK! (r0=0x%02x, r1=0x%02x)\n",
+			ch + 1, ch, r0, r1);
+		return 0;
+	}
+
+	dev_err(&dev->client->dev,
+		"a8297 LNB%u (ch %u) tone busy timeout (r1=0x%02x, mask=0x%02x)\n",
+		ch + 1, ch, r1, tone_mask);
+	return -EIO;
+}
 /* --- Sysfs /sys/lnb_conf/* --- */
 
 struct lnb_sysfs_attr {
@@ -300,6 +325,12 @@ static ssize_t lnb_sysfs_show(struct kobject *kobj, struct attribute *attr, char
 		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->rfin[la->id - 1]);
 	case 5:
 		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->diseqc_only);
+	case 6:
+		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->voltage_boost);
+	case 7:
+		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->default_tuner);
+	case 8:
+		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->active_ports);
 	default:
 		return -EINVAL;
 	}
@@ -330,6 +361,15 @@ static ssize_t lnb_sysfs_store(struct kobject *kobj, struct attribute *attr,
 	case 5:
 		lc->diseqc_only = val ? 1 : 0;
 		break;
+	case 6:
+		lc->voltage_boost = val ? 1 : 0;
+		break;
+	case 7:
+		lc->default_tuner = val & 3;
+		break;
+	case 8:
+		lc->active_ports = val & 0xf;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -347,6 +387,9 @@ static struct lnb_sysfs_attr attr_rfin1 = { .attr = { .name = "rfin1", .mode = 0
 static struct lnb_sysfs_attr attr_rfin2 = { .attr = { .name = "rfin2", .mode = 0644 }, .id = 3 };
 static struct lnb_sysfs_attr attr_rfin3 = { .attr = { .name = "rfin3", .mode = 0644 }, .id = 4 };
 static struct lnb_sysfs_attr attr_diseqc = { .attr = { .name = "diseqc_only", .mode = 0644 }, .id = 5 };
+static struct lnb_sysfs_attr attr_boost = { .attr = { .name = "voltage_boost", .mode = 0644 }, .id = 6 };
+static struct lnb_sysfs_attr attr_default = { .attr = { .name = "default_tuner", .mode = 0644 }, .id = 7 };
+static struct lnb_sysfs_attr attr_active = { .attr = { .name = "active_ports", .mode = 0644 }, .id = 8 };
 
 static struct attribute *lnb_default_attrs[] = {
 	&attr_mode.attr,
@@ -355,6 +398,9 @@ static struct attribute *lnb_default_attrs[] = {
 	&attr_rfin2.attr,
 	&attr_rfin3.attr,
 	&attr_diseqc.attr,
+	&attr_boost.attr,
+	&attr_default.attr,
+	&attr_active.attr,
 	NULL,
 };
 
@@ -372,8 +418,11 @@ static u32 tb100_select_tuner(struct tb100_fe_priv *priv)
 	u32 i;
 
 	/* Auf dem TB100 liegt RFIN1 am Gehäuse auf Tuner 3 (a8297@9 tctrl2) */
-	if (mode == 3 || mode == 2)
-		return 3;
+	if (mode == 3 || mode == 2) {
+		static const u32 demod_to_tuner[4] = { 3, 2, 1, 0 };
+		u32 demod = priv->demod_idx & 3;
+		return demod_to_tuner[demod];
+	}
 
 	if (priv->voltage == SEC_VOLTAGE_18)
 		want_bits |= 0x01;
@@ -385,6 +434,87 @@ static u32 tb100_select_tuner(struct tb100_fe_priv *priv)
 			return i;
 	}
 	return 3;
+}
+
+static int a8297_set_voltage_hw(struct a8297_tctrl *tctrl, fe_sec_voltage_t volt)
+{
+	struct a8297_dev *dev;
+	u8 val, vbits, en_bit;
+	int ret;
+
+	if (!tctrl || !tctrl->parent) {
+		pr_err("tb100_hydra: a8297_set_voltage_hw: tctrl not bound (check A8297 I2C probe)!\n");
+		return -ENODEV;
+	}
+
+	dev = tctrl->parent;
+	mutex_lock(&dev->lock);
+
+	en_bit = (tctrl->channel == 0) ? 0x08 : 0x80;
+
+	if (volt == SEC_VOLTAGE_OFF) {
+		if (!dev->awake_done) {
+			mutex_unlock(&dev->lock);
+			return 0;
+		}
+
+		val = dev->reg_ctrl_shadow & ~en_bit;
+		pr_info("a8297_set_voltage: addr=0x%02x ch=%u OFF -> ctrl=0x%02x\n",
+			dev->client ? dev->client->addr : 0, tctrl->channel, val);
+		ret = a8297_write_ctrl(dev, val);
+		if (!ret) {
+			u8 r1 = 0;
+			if (val & 0x08)
+				r1 |= 0x01;
+			if (val & 0x80)
+				r1 |= 0x10;
+			a8297_write_reg1(dev, r1);
+		}
+
+		a8297_sleep_if_idle(dev);
+		mutex_unlock(&dev->lock);
+		return ret;
+	}
+
+	/* Spannung einschalten (13V / 18V): Chip zuerst per GPIO aufwecken */
+	a8297_ensure_awake(dev);
+
+	val = dev->reg_ctrl_shadow;
+	if (!(val & en_bit)) {
+		a8297_write_ctrl(dev, val & ~en_bit);
+		msleep(5);
+	}
+
+	if (volt == SEC_VOLTAGE_13)
+		vbits = dev->voltage_boost ? 0x06 : 0x04;
+	else
+		vbits = dev->voltage_boost ? 0x02 : 0x00;
+
+	if (tctrl->channel == 0)
+		val = (val & 0xf0) | 0x08 | vbits;
+	else
+		val = (val & 0x0f) | 0x80 | (vbits << 4);
+
+	pr_info("a8297_set_voltage: addr=0x%02x ch=%u volt=%s (boost=%u) -> ctrl=0x%02x\n",
+		dev->client ? dev->client->addr : 0, tctrl->channel,
+		(volt == SEC_VOLTAGE_13) ? "13V" : "18V",
+		dev->voltage_boost, val);
+
+	ret = a8297_write_ctrl(dev, val);
+	if (!ret) {
+		u8 r1 = 0;
+		if (val & 0x08)
+			r1 |= 0x01;
+		if (val & 0x80)
+			r1 |= 0x10;
+		a8297_write_reg1(dev, r1);
+	}
+	mutex_unlock(&dev->lock);
+
+	if (!ret)
+		msleep(150);
+
+	return ret;
 }
 
 static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
@@ -404,6 +534,10 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 	priv->assigned_tuner = tuner;
 	mxl5xx_set_tuner(priv->inner_fe, tuner);
 	slot = &hdev->tuners[tuner];
+
+	if (slot->tctrl && slot->tctrl->parent)
+		((struct a8297_dev *)slot->tctrl->parent)->voltage_boost =
+			hdev->lnb_conf.voltage_boost;
 
 	mutex_lock(&slot->lock);
 
@@ -442,19 +576,27 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 			return ret;
 		}
 
-		for (retry = 0; retry < 5; retry++) {
-			msleep(20);
-			ret = a8297_verify_ok(slot->tctrl);
-			if (ret == 0)
-				break;
-		}
-		if (ret) {
-			pr_err("tb100_apply_lnb: a8297_verify_ok failed after 5 retries (ret=%d)\n", ret);
-			mutex_unlock(&slot->lock);
-			return ret;
+		if (target_volt != SEC_VOLTAGE_OFF) {
+		/* Prüft r0 (Overcurrent) und r1 (Voltage OK) */
+			ret = a8297_verify_ok(slot->tctrl, false);
+			if (ret) {
+				pr_err("tb100_apply_lnb: a8297_verify_ok failed (ret=%d)\n", ret);
+				mutex_unlock(&slot->lock);
+				return ret;
+			}
 		}
 
-		if (priv->has_diseqc_cmd) {
+		/* Mode 3 = Single: DiSEqC komplett ignorieren */
+		if (mode == 3) {
+			priv->has_diseqc_cmd = false;
+			pr_info("tb100_diseqc: mode=3, DiSEqC ignored (single LNB)\n");
+		}
+
+		/* Mode 2 = Mini-DiSEqC: Master-Commands unterdruecken.
+		 * Auf dieser Hardware kommt der echte DiSEqC-Pfad vom MxL zum Allegro
+		 * nicht an – nur der Tone-Burst funktioniert.
+		 */
+		if (mode != 2 && priv->has_diseqc_cmd) {
 			/* Unicable I & II / JESS (EN 50494 / EN 50607):
 			 * 18V-Spannung mindestens 20ms vor und 85ms nach Start des DiSEqC-Telegramms halten,
 			 * damit alle 4-5 Bytes (54-67.5ms) komplett im 18V-Fenster liegen.
@@ -478,8 +620,23 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
                                 priv->last_cmd.msg[2], priv->last_cmd.msg[3],
                                 priv->last_cmd.msg[4]);
 			priv->has_diseqc_cmd = false;
-		}
+                        } else if (mode == 2 && priv->has_diseqc_cmd) {
+				/* Master-Command senden, Burst bleibt aus */
+				msleep(15);
+				mxl5xx_diseqc_cmd(priv->inner_fe, tuner, &priv->last_cmd);
+				msleep(50);
+				pr_info("tb100_diseqc: mode=2, master cmd sent (no burst)\n");
+				priv->has_diseqc_cmd = false;
+			}
 
+			/* Burst nur senden wenn nicht mode 2 */
+			if (mode != 2 && mode != 3 && (priv->burst == SEC_MINI_A || priv->burst == SEC_MINI_B)) {
+				msleep(50);
+				mxl5xx_diseqc_burst(priv->inner_fe, tuner, priv->burst);
+				msleep(50);
+				pr_info("tb100_burst: tuner=%u burst=%s\n",
+					tuner, (priv->burst == SEC_MINI_B) ? "B" : "A");
+			}
 		if (target_tone == SEC_TONE_ON)
 			mxl5xx_set_tone_hw(priv->inner_fe, tuner, SEC_TONE_ON);
 
@@ -503,12 +660,43 @@ static int tb100_fe_init(struct dvb_frontend *fe)
 	return 0;
 }
 
+static int tb100_fe_set_voltage(struct dvb_frontend *fe, fe_sec_voltage_t voltage)
+{
+        struct tb100_fe_priv *priv = fe->demodulator_priv;
+
+        priv->voltage = voltage;
+
+        /* Bei SEC_VOLTAGE_OFF direkt abschalten, falls kein anderer Demod den Tuner nutzt */
+        if (voltage == SEC_VOLTAGE_OFF) {
+                struct tb100_hydra_dev *hdev = priv->hdev;
+                u32 tuner = priv->assigned_tuner & 3;
+                struct tb100_tuner_slot *slot = &hdev->tuners[tuner];
+                struct tb100_fe_priv *other;
+                bool in_use = false;
+
+                mutex_lock(&slot->lock);
+                list_for_each_entry(other, &hdev->fe_list, list) {
+                        if (other != priv && other->assigned_tuner == tuner &&
+                            other->voltage != SEC_VOLTAGE_OFF) {
+                                in_use = true;
+                                break;
+                        }
+                }
+                if (!in_use && slot->tctrl) {
+                        a8297_set_voltage_hw(slot->tctrl, SEC_VOLTAGE_OFF);
+                        slot->last_band_cfg = 0xffffffff;
+                }
+                mutex_unlock(&slot->lock);
+        }
+        return 0;
+}
+
 static int tb100_fe_sleep(struct dvb_frontend *fe)
 {
 	struct tb100_fe_priv *priv = fe->demodulator_priv;
 
-	/* Hardware-Tuner aktiv lassen (ersetzt close(fe_fd)-Suppression im Shim) */
 	priv->last_freq = 0;
+	return tb100_fe_set_voltage(fe, SEC_VOLTAGE_OFF); /*new*/
 	return 0;
 }
 
@@ -542,13 +730,15 @@ static void tb100_normalize_dtv_cache(struct dtv_frontend_properties *p)
 
 static int tb100_fe_set_frontend(struct dvb_frontend *fe)
 {
-	struct tb100_fe_priv *priv;
+	struct tb100_fe_priv *priv = NULL;
 	int ret;
 
         if (!fe || !fe->demodulator_priv) {
             pr_err("tb100_hydra: NULL fe or demodulator_priv\n");
             return -ENODEV;
         }
+
+        priv = fe->demodulator_priv;
 
         tb100_normalize_dtv_cache(&fe->dtv_property_cache);
         pr_info("TB100_CALL: set_frontend demod=%u freq=%u\n", priv->demod_idx, fe->dtv_property_cache.frequency);
@@ -679,7 +869,7 @@ static int tb100_fe_get_frontend(struct dvb_frontend *fe)
 	fe->dtv_property_cache = priv->inner_fe->dtv_property_cache;
 	return ret;
 }
-
+/* old implementation
 static int tb100_fe_set_voltage(struct dvb_frontend *fe, fe_sec_voltage_t voltage)
 {
 	struct tb100_fe_priv *priv = fe->demodulator_priv;
@@ -690,6 +880,7 @@ static int tb100_fe_set_voltage(struct dvb_frontend *fe, fe_sec_voltage_t voltag
 	priv->voltage = voltage;
 	return 0;
 }
+*/
 
 static int tb100_fe_set_tone(struct dvb_frontend *fe, fe_sec_tone_mode_t tone)
 {
@@ -796,6 +987,9 @@ int hydra_device_register(struct i2c_adapter *adap, u8 addr, struct hydra_dev_cf
 	hdev->lnb_conf.rfin[2] = 2;
 	hdev->lnb_conf.rfin[3] = 3;
 	hdev->lnb_conf.diseqc_only = 0;
+	hdev->lnb_conf.voltage_boost = 0;
+	hdev->lnb_conf.default_tuner = 0;
+	hdev->lnb_conf.active_ports = 0;
 
 	/* Chip-Version auslesen (1 = A1, 2 = B0) */
 	if (mxl5xx_get_chipversion(adap, addr, &chipver) == 0)
