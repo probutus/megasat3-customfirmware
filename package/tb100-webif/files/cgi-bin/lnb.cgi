@@ -29,21 +29,24 @@ if [ "${REQUEST_METHOD:-GET}" = "POST" ] && [ -n "$CONTENT_LENGTH" ] && [ "$CONT
   SAT_A=$(get sat_a)
   SAT_B=$(get sat_b)
 
-  # Checkboxen → Bitmaske (sport* für Single, port* für Mini)
+  # Checkboxen → Bitmaske (sport* für Single, port* für Mini-DiSEqC)
   AP=0
-  if echo "$POST_DATA" | grep -q 'sport[0-3]='; then
-    echo "$POST_DATA" | grep -q 'sport0=on' && AP=$((AP|1))
-    echo "$POST_DATA" | grep -q 'sport1=on' && AP=$((AP|2))
-    echo "$POST_DATA" | grep -q 'sport2=on' && AP=$((AP|4))
-    echo "$POST_DATA" | grep -q 'sport3=on' && AP=$((AP|8))
-    ACTIVE_PORTS=$AP
-  elif echo "$POST_DATA" | grep -q 'port[0-3]='; then
-    echo "$POST_DATA" | grep -q 'port0=on' && AP=$((AP|1))
-    echo "$POST_DATA" | grep -q 'port1=on' && AP=$((AP|2))
-    echo "$POST_DATA" | grep -q 'port2=on' && AP=$((AP|4))
-    echo "$POST_DATA" | grep -q 'port3=on' && AP=$((AP|8))
-    ACTIVE_PORTS=$AP
-  fi
+  case "$LNB_MODE" in
+    single)
+      echo "$POST_DATA" | grep -q 'sport0=on' && AP=$((AP|1))
+      echo "$POST_DATA" | grep -q 'sport1=on' && AP=$((AP|2))
+      echo "$POST_DATA" | grep -q 'sport2=on' && AP=$((AP|4))
+      echo "$POST_DATA" | grep -q 'sport3=on' && AP=$((AP|8))
+      ACTIVE_PORTS=$AP
+      ;;
+    minidiseqc)
+      echo "$POST_DATA" | grep -q 'port0=on' && AP=$((AP|1))
+      echo "$POST_DATA" | grep -q 'port1=on' && AP=$((AP|2))
+      echo "$POST_DATA" | grep -q 'port2=on' && AP=$((AP|4))
+      echo "$POST_DATA" | grep -q 'port3=on' && AP=$((AP|8))
+      ACTIVE_PORTS=$AP
+      ;;
+  esac
 
   case "$LNB_MODE" in
     minidiseqc|quattro|quad|single) ;;
@@ -241,9 +244,20 @@ cat << 'HTMLFOOT'
 <script>
 function showSection() {
   var m = document.getElementById('mode').value;
-  document.getElementById('sec-single').style.display   = (m === 'single')     ? 'block' : 'none';
-  document.getElementById('sec-mini').style.display     = (m === 'minidiseqc') ? 'block' : 'none';
-  document.getElementById('sec-quattro').style.display  = (m === 'quattro')    ? 'block' : 'none';
+  var sections = {
+    'single':     document.getElementById('sec-single'),
+    'minidiseqc': document.getElementById('sec-mini'),
+    'quattro':    document.getElementById('sec-quattro')
+  };
+
+  for (var key in sections) {
+    var active = (m === key);
+    sections[key].style.display = active ? 'block' : 'none';
+    var inputs = sections[key].querySelectorAll('input, select');
+    for (var i = 0; i < inputs.length; i++) {
+      inputs[i].disabled = !active;
+    }
+  }
 }
 showSection();
 </script>
