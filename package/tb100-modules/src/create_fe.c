@@ -912,12 +912,12 @@ struct a8297_dev {
 	struct tb100_gpio_desc en_gpio;   /* +0x28 (16 Bytes) */
 	int irq_gpio;                     /* +0x38 */
 	struct work_struct fault_work;    /* +0x3c (20 Bytes) */
-	u32 work_pad;                     /* +0x4c -> füllt auf +0x50 auf */
+	u32 awake_done;                   /* +0x4c */
 	int fault_pending;                /* +0x50 */
 	u8 reg_ctrl_shadow;               /* +0x54 */
 	u8 has_rst;                       /* +0x55 */
 	u8 has_en;                        /* +0x56 */
-	u8 pad57;                         /* +0x57 */
+	u8 reg_tone_shadow;               /* +0x57 */
 	struct a8297_tctrl tctrl1;        /* +0x58 (16 Bytes) */
 	struct a8297_tctrl tctrl2;        /* +0x68 (16 Bytes) */
 	u32 voltage_boost;                /* +0x78 */
