@@ -602,9 +602,9 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 			pr_info("tb100_diseqc: tuner=%u msg=%02x %02x %02x %02x\n",
 				tuner, priv->last_cmd.msg[0], priv->last_cmd.msg[1],
 				priv->last_cmd.msg[2], priv->last_cmd.msg[3]);
-			msleep(25);
+			msleep(30);
 			mxl5xx_diseqc_cmd(priv->inner_fe, tuner, &priv->last_cmd);
-			msleep(45);
+			msleep(150);
 		}
 		priv->has_diseqc_cmd = false;
 
