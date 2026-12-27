@@ -1,7 +1,6 @@
 #!/bin/sh
 PATH="/sbin:/usr/sbin:/bin:/usr/bin"
 
-# Defaults laden
 LNB_MODE="single"
 DEFAULT_TUNER=0
 ACTIVE_PORTS=0
@@ -14,10 +13,8 @@ SAT_A="19.2E"
 SAT_B="13.0E"
 [ -f /data/lnb.conf ] && . /data/lnb.conf
 
-# POST?
 if [ "${REQUEST_METHOD:-GET}" = "POST" ] && [ -n "$CONTENT_LENGTH" ] && [ "$CONTENT_LENGTH" -gt 0 ]; then
   POST_DATA=$(dd bs=1 count="$CONTENT_LENGTH" 2>/dev/null)
-
   get() { echo "$POST_DATA" | tr '&' '\n' | sed -n "s/^$1=//p"; }
 
   LNB_MODE=$(get lnb_mode)
@@ -31,14 +28,23 @@ if [ "${REQUEST_METHOD:-GET}" = "POST" ] && [ -n "$CONTENT_LENGTH" ] && [ "$CONT
   SAT_A=$(get sat_a)
   SAT_B=$(get sat_b)
 
-  # Checkboxen → Bitmaske (sport* für Single, port* für Mini-DiSEqC)
+  case "$LNB_MODE" in
+    minidiseqc|quattro|quad|single) ;;
+    *) LNB_MODE="single" ;;
+  esac
+  DEFAULT_TUNER=${DEFAULT_TUNER:-0}
+  VOLTAGE_BOOST=${VOLTAGE_BOOST:-1}
+
   AP=0
   case "$LNB_MODE" in
     single)
-      echo "$POST_DATA" | grep -q 'sport0=on' && AP=$((AP|1))
-      echo "$POST_DATA" | grep -q 'sport1=on' && AP=$((AP|2))
-      echo "$POST_DATA" | grep -q 'sport2=on' && AP=$((AP|4))
-      echo "$POST_DATA" | grep -q 'sport3=on' && AP=$((AP|8))
+      ACTIVE_PORTS=$((1 << DEFAULT_TUNER))
+      ;;
+    quad)
+      echo "$POST_DATA" | grep -q 'qport0=on' && AP=$((AP|1))
+      echo "$POST_DATA" | grep -q 'qport1=on' && AP=$((AP|2))
+      echo "$POST_DATA" | grep -q 'qport2=on' && AP=$((AP|4))
+      echo "$POST_DATA" | grep -q 'qport3=on' && AP=$((AP|8))
       ACTIVE_PORTS=$AP
       ;;
     minidiseqc)
@@ -49,14 +55,7 @@ if [ "${REQUEST_METHOD:-GET}" = "POST" ] && [ -n "$CONTENT_LENGTH" ] && [ "$CONT
       ACTIVE_PORTS=$AP
       ;;
   esac
-
-  case "$LNB_MODE" in
-    minidiseqc|quattro|quad|single) ;;
-    *) LNB_MODE="single" ;;
-  esac
-  DEFAULT_TUNER=${DEFAULT_TUNER:-0}
   ACTIVE_PORTS=${ACTIVE_PORTS:-0}
-  VOLTAGE_BOOST=${VOLTAGE_BOOST:-1}
 
   if [ "$ACTIVE_PORTS" -gt 0 ] 2>/dev/null; then
     if [ $((ACTIVE_PORTS & (1 << DEFAULT_TUNER))) -eq 0 ]; then
@@ -68,6 +67,7 @@ if [ "${REQUEST_METHOD:-GET}" = "POST" ] && [ -n "$CONTENT_LENGTH" ] && [ "$CONT
       done
     fi
   fi
+
   RF1_ROLE=${RF1_ROLE:-HL}; RF1_SAT=${RF1_SAT:-A}
   RF2_ROLE=${RF2_ROLE:-VL}; RF2_SAT=${RF2_SAT:-A}
   RF3_ROLE=${RF3_ROLE:-HH}; RF3_SAT=${RF3_SAT:-A}
@@ -101,7 +101,6 @@ CONF
   exit 0
 fi
 
-# ---------- GET: Formular ----------
 echo "Content-type: text/html; charset=utf-8"
 echo ""
 
@@ -111,7 +110,6 @@ CH_CNT=0
 
 sel() { [ "$1" = "$2" ] && echo "selected"; }
 chk() { local bit=$1; [ $((ACTIVE_PORTS & bit)) -ne 0 ] && echo "checked"; }
-
 cat << HTMLHEAD
 <!DOCTYPE html>
 <html lang="de">
@@ -183,12 +181,13 @@ if (location.search.indexOf("saved=1") >= 0) {
 </script>
 <form method="POST" action="/cgi-bin/lnb.cgi" id="f">
 HTMLHEAD
-# Mode select (always visible)
+
 cat << HTML
 <label>Modus</label>
 <select name="lnb_mode" id="mode" onchange="showSection()">
-  <option value="single" $(sel "$LNB_MODE" single)>Single / Universal</option>
-  <option value="minidiseqc" $(sel "$LNB_MODE" minidiseqc)>Mini-DiSEqC</option>
+  <option value="single" $(sel "$LNB_MODE" single)>Single / Universal (1 Kabel)</option>
+  <option value="quad" $(sel "$LNB_MODE" quad)>Quad (mehrere Kabel)</option>
+  <option value="minidiseqc" $(sel "$LNB_MODE" minidiseqc)>Mini-DiSEqC (Sat A/B)</option>
   <option value="quattro" $(sel "$LNB_MODE" quattro)>Quattro</option>
 </select>
 
@@ -198,27 +197,30 @@ cat << HTML
   <option value="0" $(sel "$VOLTAGE_BOOST" 0)>Aus</option>
 </select>
 
-<!-- SINGLE -->
 <div id="sec-single" class="section">
-  <h3>Ports (Single / Universal)</h3>
-  <label>Default-Tuner</label>
+  <h3>Single / Universal LNB</h3>
+  <label>Angeschlossener Port</label>
   <select name="default_tuner">
     <option value="0" $(sel "$DEFAULT_TUNER" 0)>RFIN4 (Tuner 0)</option>
     <option value="1" $(sel "$DEFAULT_TUNER" 1)>RFIN3 (Tuner 1)</option>
     <option value="2" $(sel "$DEFAULT_TUNER" 2)>RFIN2 (Tuner 2)</option>
     <option value="3" $(sel "$DEFAULT_TUNER" 3)>RFIN1 (Tuner 3)</option>
   </select>
-  <label style="margin-top:1rem">Belegte Kanäle</label>
-  <div class="ports">
-    <label><input type="checkbox" name="sport0" $(chk 1)> RFIN4 (Tuner 0)</label>
-    <label><input type="checkbox" name="sport1" $(chk 2)> RFIN3 (Tuner 1)</label>
-    <label><input type="checkbox" name="sport2" $(chk 4)> RFIN2 (Tuner 2)</label>
-    <label><input type="checkbox" name="sport3" $(chk 8)> RFIN1 (Tuner 3)</label>
-  </div>
-  <div class="hint">Keine Auswahl = nur Default-Tuner</div>
+  <div class="hint">Nutzt ausschließlich diesen Eingang (ohne Tone-Burst).</div>
 </div>
 
-<!-- MINI-DISEQC -->
+<div id="sec-quad" class="section">
+  <h3>Quad LNB (unabhängige Leitungen)</h3>
+  <label style="margin-top:0.5rem">Belegte Kanäle</label>
+  <div class="ports">
+    <label><input type="checkbox" name="qport0" $(chk 1)> RFIN4 (Tuner 0)</label>
+    <label><input type="checkbox" name="qport1" $(chk 2)> RFIN3 (Tuner 1)</label>
+    <label><input type="checkbox" name="qport2" $(chk 4)> RFIN2 (Tuner 2)</label>
+    <label><input type="checkbox" name="qport3" $(chk 8)> RFIN1 (Tuner 3)</label>
+  </div>
+  <div class="hint">Jeder belegte Port schaltet Polarisation &amp; Band unabhängig (ohne Tone-Burst).</div>
+</div>
+
 <div id="sec-mini" class="section">
   <h3>Mini-DiSEqC</h3>
   <div class="row">
@@ -250,7 +252,6 @@ cat << HTML
   </div>
 </div>
 
-<!-- QUATTRO -->
 <div id="sec-quattro" class="section">
   <h3>Quattro-Bänder</h3>
 HTML
@@ -294,6 +295,7 @@ function showSection() {
   var m = document.getElementById('mode').value;
   var sections = {
     'single':     document.getElementById('sec-single'),
+    'quad':       document.getElementById('sec-quad'),
     'minidiseqc': document.getElementById('sec-mini'),
     'quattro':    document.getElementById('sec-quattro')
   };
