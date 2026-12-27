@@ -5,6 +5,7 @@ obj-m += tb100_sp.o
 obj-m += tb100_lpu2.o
 obj-m += dump_mxl.o
 obj-m += sram_debug.o
+obj-m += tb100_spi.o
 
 mxl584-objs := mxl5xx.o tb100_hydra.o
 
