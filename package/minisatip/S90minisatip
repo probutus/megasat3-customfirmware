@@ -67,7 +67,7 @@ start() {
         E_ARGS="-e ${DEFAULT_TUNER:-0}"
     fi
 
-    ARGS="-R /usr/share/minisatip/html -b 3760000:8000000"
+    ARGS="-R /usr/share/minisatip/html -b 3760000:8000000 -9 -o 127.0.0.1"
     ARGS="$ARGS --delsys 0:dvbs2,1:dvbs2,2:dvbs2,3:dvbs2,4:dvbs2,5:dvbs2,6:dvbs2,7:dvbs2"
     ARGS="$ARGS --adapter-timeout *:0 $E_ARGS"
 
