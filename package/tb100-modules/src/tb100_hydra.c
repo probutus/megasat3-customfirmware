@@ -486,9 +486,9 @@ static int a8297_set_voltage_hw(struct a8297_tctrl *tctrl, fe_sec_voltage_t volt
 	}
 
 	if (volt == SEC_VOLTAGE_13)
-		vbits = dev->voltage_boost ? 0x06 : 0x04;
-	else
 		vbits = dev->voltage_boost ? 0x02 : 0x00;
+	else
+		vbits = dev->voltage_boost ? 0x05 : 0x04;
 
 	if (tctrl->channel == 0)
 		val = (val & 0xf0) | 0x08 | vbits;
@@ -523,16 +523,16 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 	struct tb100_tuner_slot *slot;
 	u32 tuner = tb100_select_tuner(priv);
 	u32 mode = hdev->lnb_conf.mode;
+	u32 band_cfg;
+	fe_sec_voltage_t target_volt = priv->voltage;
+	fe_sec_tone_mode_t target_tone = priv->tone;
+	int ret = 0;
 
 	if (mode == 3) {
 		if (tuner < 4 && hdev->tuners[tuner].tctrl)
 			a8297_set_voltage_hw(hdev->tuners[tuner].tctrl, SEC_VOLTAGE_OFF);
 		return -ENODEV;
 	}
-	u32 band_cfg;
-	fe_sec_voltage_t target_volt = priv->voltage;
-	fe_sec_tone_mode_t target_tone = priv->tone;
-	int ret = 0;
 
 	if (tuner >= 4)
 		tuner = 0;
@@ -553,7 +553,7 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 			mutex_unlock(&slot->lock);
 			return ret;
 		}
-		/* let the tuner lock */
+		/* Tuner nach Aktivierung einschwingen lassen */
 		msleep(300);
 		slot->active = true;
 	}
@@ -563,23 +563,22 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 		u32 r = hdev->lnb_conf.rfin[tuner];
 		target_volt = (r & 0x01) ? SEC_VOLTAGE_18 : SEC_VOLTAGE_13;
 		target_tone = (r & 0x02) ? SEC_TONE_ON : SEC_TONE_OFF;
-	} else if (mode == 3) {
-		target_volt = SEC_VOLTAGE_OFF;
-		target_tone = SEC_TONE_OFF;
 	} else if (target_volt == SEC_VOLTAGE_OFF) {
 		target_volt = SEC_VOLTAGE_13;
 		priv->voltage = SEC_VOLTAGE_13;
 	}
 
-        band_cfg = (priv->voltage & 0x0f) | ((target_tone & 0x0f) << 4) | ((priv->burst & 0x0f) << 8) | (mode << 16);
+	band_cfg = (target_volt & 0x0f) |
+		   ((target_tone & 0x0f) << 4) |
+		   ((priv->burst & 0x0f) << 8) |
+		   (mode << 16);
 
 	if (slot->last_band_cfg != band_cfg || priv->has_diseqc_cmd) {
-		int retry;
 		/* Vor Spannungs-/DiSEqC-Wechsel 22-kHz-Dauerton kurz abschalten */
 		mxl5xx_set_tone_hw(priv->inner_fe, tuner, SEC_TONE_OFF);
 
-                pr_info("tb100_apply_lnb: mode=%u diseqc_only=%u priv_volt=%d target_volt=%d tone=%d burst=%d\n",
-                            mode, hdev->lnb_conf.diseqc_only, priv->voltage, target_volt, target_tone, priv->burst);
+		pr_info("tb100_apply_lnb: Mode=%u diseqc_only=%u priv_volt=%d target_volt=%d tone=%d burst=%d\n",
+			mode, hdev->lnb_conf.diseqc_only, priv->voltage, target_volt, target_tone, priv->burst);
 
 		ret = a8297_set_voltage_hw(slot->tctrl, target_volt);
 		if (ret) {
@@ -589,7 +588,7 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 		}
 
 		if (target_volt != SEC_VOLTAGE_OFF) {
-		/* Prüft r0 (Overcurrent) und r1 (Voltage OK) */
+			/* Prueft r0 (Overcurrent) und r1 (Voltage OK) */
 			ret = a8297_verify_ok(slot->tctrl, false);
 			if (ret) {
 				pr_err("tb100_apply_lnb: a8297_verify_ok failed (ret=%d)\n", ret);
@@ -598,65 +597,28 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 			}
 		}
 
-		/* Mode 1 = Quad LNB, Mode 3 = LNB off: DiSEqC komplett ignorieren */
-		if (mode == 1 || mode == 3) {
-			priv->has_diseqc_cmd = false;
+		/* Mode 2 = DiSEqC 1.0 (Sat A/B): nur 4-Byte Master-Command senden */
+		if (mode == 2 && priv->has_diseqc_cmd) {
+			pr_info("tb100_diseqc: tuner=%u msg=%02x %02x %02x %02x\n",
+				tuner, priv->last_cmd.msg[0], priv->last_cmd.msg[1],
+				priv->last_cmd.msg[2], priv->last_cmd.msg[3]);
+			msleep(25);
+			mxl5xx_diseqc_cmd(priv->inner_fe, tuner, &priv->last_cmd);
+			msleep(45);
 		}
+		priv->has_diseqc_cmd = false;
 
-		/* Mode 2 = Mini-DiSEqC: Master-Commands unterdruecken.
-		 * Auf dieser Hardware kommt der echte DiSEqC-Pfad vom MxL zum Allegro
-		 * nicht an – nur der Tone-Burst funktioniert.
-		 */
-		if (mode != 2 && priv->has_diseqc_cmd) {
-			/* Unicable I & II / JESS (EN 50494 / EN 50607):
-			 * 18V-Spannung mindestens 20ms vor und 85ms nach Start des DiSEqC-Telegramms halten,
-			 * damit alle 4-5 Bytes (54-67.5ms) komplett im 18V-Fenster liegen.
-			 */
-			if (priv->last_cmd.msg[0] == 0x70 || priv->last_cmd.msg[0] == 0x71 ||
-			    (priv->last_cmd.msg[0] == 0xe0 && priv->last_cmd.msg[2] == 0x5a)) {
-				a8297_set_voltage_hw(slot->tctrl, SEC_VOLTAGE_18);
-				msleep(25);
-				mxl5xx_diseqc_cmd(priv->inner_fe, tuner, &priv->last_cmd);
-				msleep(85);
-				a8297_set_voltage_hw(slot->tctrl, SEC_VOLTAGE_13);
-				msleep(15);
-			} else {
-				msleep(15);
-				mxl5xx_diseqc_cmd(priv->inner_fe, tuner, &priv->last_cmd);
-				msleep(50);
-			}
-                        pr_info("tb100_diseqc: tuner=%u len=%u msg=%02x %02x %02x %02x %02x\n",
-                                tuner, priv->last_cmd.msg_len,
-                                priv->last_cmd.msg[0], priv->last_cmd.msg[1],
-                                priv->last_cmd.msg[2], priv->last_cmd.msg[3],
-                                priv->last_cmd.msg[4]);
-			priv->has_diseqc_cmd = false;
-                        } else if (mode == 2 && priv->has_diseqc_cmd) {
-				/* Master-Command senden, Burst bleibt aus */
-				msleep(15);
-				mxl5xx_diseqc_cmd(priv->inner_fe, tuner, &priv->last_cmd);
-				msleep(50);
-				pr_info("tb100_diseqc: mode=2, master cmd sent (no burst)\n");
-				priv->has_diseqc_cmd = false;
-			}
-
-			/* Burst nur senden wenn nicht mode 2 */
-			if (mode != 2 && mode != 3 && (priv->burst == SEC_MINI_A || priv->burst == SEC_MINI_B)) {
-				msleep(50);
-				mxl5xx_diseqc_burst(priv->inner_fe, tuner, priv->burst);
-				msleep(50);
-				pr_info("tb100_burst: tuner=%u burst=%s\n",
-					tuner, (priv->burst == SEC_MINI_B) ? "B" : "A");
-			}
 		if (target_tone == SEC_TONE_ON)
 			mxl5xx_set_tone_hw(priv->inner_fe, tuner, SEC_TONE_ON);
+
+		/* LNB-Oszillator / Spannungsumschaltung (13/18V & 22kHz) einschwingen lassen */
+		msleep(100);
 
 		slot->last_band_cfg = band_cfg;
 	}
 
 	mutex_unlock(&slot->lock);
 	return 0;
-
 }
 
 /* --- Wrapper-Callbacks für struct dvb_frontend_ops --- */

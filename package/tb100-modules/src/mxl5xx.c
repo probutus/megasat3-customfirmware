@@ -1317,6 +1317,8 @@ int mxl5xx_diseqc_cmd(struct dvb_frontend *fe, u32 tuner,
 	diseqcSendMsg.diseqcId = tuner;
 	diseqcSendMsg.msgLength = cmd->msg_len;
 	diseqcSendMsg.toneBurst = 0;
+	if (cmd->msg_len >= 4 && cmd->msg[0] == 0xe0 && cmd->msg[1] == 0x10 && cmd->msg[2] == 0x38)
+		diseqcSendMsg.toneBurst = (cmd->msg[3] & 0x04) ? 2 : 1;
 	memcpy(diseqcSendMsg.diseqcMsg, cmd->msg, cmd->msg_len);
 
 	BUILD_HYDRA_CMD(MXL_HYDRA_DISEQC_MSG_CMD,
