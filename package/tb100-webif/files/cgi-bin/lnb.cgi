@@ -57,6 +57,17 @@ if [ "${REQUEST_METHOD:-GET}" = "POST" ] && [ -n "$CONTENT_LENGTH" ] && [ "$CONT
   DEFAULT_TUNER=${DEFAULT_TUNER:-0}
   ACTIVE_PORTS=${ACTIVE_PORTS:-0}
   VOLTAGE_BOOST=${VOLTAGE_BOOST:-1}
+
+  if [ "$ACTIVE_PORTS" -gt 0 ] 2>/dev/null; then
+    if [ $((ACTIVE_PORTS & (1 << DEFAULT_TUNER))) -eq 0 ]; then
+      for p in 0 1 2 3; do
+        if [ $((ACTIVE_PORTS & (1 << p))) -ne 0 ]; then
+          DEFAULT_TUNER=$p
+          break
+        fi
+      done
+    fi
+  fi
   RF1_ROLE=${RF1_ROLE:-HL}; RF1_SAT=${RF1_SAT:-A}
   RF2_ROLE=${RF2_ROLE:-VL}; RF2_SAT=${RF2_SAT:-A}
   RF3_ROLE=${RF3_ROLE:-HH}; RF3_SAT=${RF3_SAT:-A}

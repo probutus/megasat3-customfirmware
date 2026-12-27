@@ -23,11 +23,6 @@ start() {
     [ -f /sys/class/leds/ledred_status/brightness ] && echo 0 > /sys/class/leds/ledred_status/brightness
     [ -f /sys/class/leds/ledgreen_status/brightness ] && echo 255 > /sys/class/leds/ledgreen_status/brightness
 
-    # Defaults (werden von S90minisatip überschrieben)
-    if [ -d /sys/lnb_conf ]; then
-        echo 3 > /sys/lnb_conf/mode 2>/dev/null
-        echo 0 > /sys/lnb_conf/voltage_boost 2>/dev/null
-    fi
 }
 
 stop() {

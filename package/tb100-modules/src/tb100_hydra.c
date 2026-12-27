@@ -418,7 +418,7 @@ static u32 tb100_select_tuner(struct tb100_fe_priv *priv)
 	u32 i;
 
 	/* Auf dem TB100 liegt RFIN1 am Gehäuse auf Tuner 3 (a8297@9 tctrl2) */
-	if (mode == 3 || mode == 2) {
+	if (mode == 1 || mode == 2) {
 		static const u32 demod_to_tuner[4] = { 3, 2, 1, 0 };
 		u32 demod = priv->demod_idx & 3;
 		return demod_to_tuner[demod];
@@ -523,6 +523,12 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 	struct tb100_tuner_slot *slot;
 	u32 tuner = tb100_select_tuner(priv);
 	u32 mode = hdev->lnb_conf.mode;
+
+	if (mode == 3) {
+		if (tuner < 4 && hdev->tuners[tuner].tctrl)
+			a8297_set_voltage_hw(hdev->tuners[tuner].tctrl, SEC_VOLTAGE_OFF);
+		return -ENODEV;
+	}
 	u32 band_cfg;
 	fe_sec_voltage_t target_volt = priv->voltage;
 	fe_sec_tone_mode_t target_tone = priv->tone;
@@ -552,11 +558,17 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 		slot->active = true;
 	}
 
-	/* In mode 0 (Quattro) feste LNB-Spannung/Ton je nach rfin[tuner] */
+	/* Originalfirmware /sys/lnb_conf/mode: 0=Quattro, 1=Quad, 2=OneLNB/MiniDiSEqC, 3=Off */
 	if (mode == 0) {
 		u32 r = hdev->lnb_conf.rfin[tuner];
 		target_volt = (r & 0x01) ? SEC_VOLTAGE_18 : SEC_VOLTAGE_13;
 		target_tone = (r & 0x02) ? SEC_TONE_ON : SEC_TONE_OFF;
+	} else if (mode == 3) {
+		target_volt = SEC_VOLTAGE_OFF;
+		target_tone = SEC_TONE_OFF;
+	} else if (target_volt == SEC_VOLTAGE_OFF) {
+		target_volt = SEC_VOLTAGE_13;
+		priv->voltage = SEC_VOLTAGE_13;
 	}
 
         band_cfg = (priv->voltage & 0x0f) | ((target_tone & 0x0f) << 4) | ((priv->burst & 0x0f) << 8) | (mode << 16);
@@ -586,10 +598,9 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 			}
 		}
 
-		/* Mode 3 = Single: DiSEqC komplett ignorieren */
-		if (mode == 3) {
+		/* Mode 1 = Quad LNB, Mode 3 = LNB off: DiSEqC komplett ignorieren */
+		if (mode == 1 || mode == 3) {
 			priv->has_diseqc_cmd = false;
-			pr_info("tb100_diseqc: mode=3, DiSEqC ignored (single LNB)\n");
 		}
 
 		/* Mode 2 = Mini-DiSEqC: Master-Commands unterdruecken.
@@ -694,10 +705,14 @@ static int tb100_fe_set_voltage(struct dvb_frontend *fe, fe_sec_voltage_t voltag
 static int tb100_fe_sleep(struct dvb_frontend *fe)
 {
 	struct tb100_fe_priv *priv = fe->demodulator_priv;
+	fe_sec_voltage_t saved_volt = priv->voltage;
+	int ret;
 
 	priv->last_freq = 0;
-	return tb100_fe_set_voltage(fe, SEC_VOLTAGE_OFF); /*new*/
-	return 0;
+	ret = tb100_fe_set_voltage(fe, SEC_VOLTAGE_OFF);
+	if (saved_volt != SEC_VOLTAGE_OFF)
+		priv->voltage = saved_volt;
+	return ret;
 }
 
 static void tb100_fe_release(struct dvb_frontend *fe)

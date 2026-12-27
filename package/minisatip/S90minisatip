@@ -50,11 +50,14 @@ apply_sysfs() {
             set_rfin "$SYSFS/rfin1" "$RF3_ROLE" "$RF3_SAT"
             set_rfin "$SYSFS/rfin0" "$RF4_ROLE" "$RF4_SAT"
             ;;
-        minidiseqc|unicable|jess)
-            echo 2 > "$SYSFS/mode"
+        quad)
+            echo 1 > "$SYSFS/mode"
             ;;
-        *)
+        off)
             echo 3 > "$SYSFS/mode"
+            ;;
+        single|minidiseqc|*)
+            echo 2 > "$SYSFS/mode"
             ;;
     esac
 
@@ -94,19 +97,35 @@ wait_net() {
 }
 
 start() {
+    ulimit -s 2048
     apply_sysfs
     wait_net
 
     E_ARGS=$(build_e_args "$ACTIVE_PORTS")
+    D_ARGS=""
 
     case "$LNB_MODE" in
         quattro)
             E_ARGS="-e 0 -e 1 -e 2 -e 3"
             ;;
+        single)
+            # 1 Port = echtes Single-LNB (Slaves teilen Band); >1 Port = Quad-LNB (jeder Port schaltet frei)
+            case "$ACTIVE_PORTS" in
+                0|1|2|4|8)
+                    D_ARGS="-d *:${DEFAULT_TUNER}-0"
+                    ;;
+                *)
+                    [ -d "$SYSFS" ] && echo 1 > "$SYSFS/mode"
+                    ;;
+            esac
+            ;;
+        minidiseqc)
+            D_ARGS="-d *:${DEFAULT_TUNER}-0"
+            ;;
     esac
 
     echo "Starting minisatip (mode=$LNB_MODE default=$DEFAULT_TUNER active=$ACTIVE_PORTS boost=$VOLTAGE_BOOST)"
-    echo "  args: $E_ARGS"
+    echo "  args: $E_ARGS $D_ARGS"
 
     /usr/bin/minisatip \
         -R /usr/share/minisatip/html \
@@ -116,6 +135,7 @@ start() {
         --delsys 0:dvbs2,1:dvbs2,2:dvbs2,3:dvbs2,4:dvbs2,5:dvbs2,6:dvbs2,7:dvbs2 \
         --adapter-timeout *:0 \
         $E_ARGS \
+        $D_ARGS \
         >/var/log/minisatip.log 2>&1 &
 }
 
