@@ -36,7 +36,7 @@ struct hydra_dev_cfg {
 /* /sys/lnb_conf/ Konfiguration (identisch zum Original-Treiber) */
 struct lnb_conf_state {
 	struct kobject kobj;
-	u32 mode;           /* 0=Quattro, 1=Quad, 2=Unicable/DiSEqC, 3=Single */
+	u32 mode;           /* 0=Quattro, 1=Quad, 2=DiSEqC1.0, 3=Off, 4=Unicable-XBar */
 	u32 rfin[4];        /* Zuordnung / Band-Maske für Tuner 0..3 */
 	u32 diseqc_only;
 	u32 voltage_boost;
@@ -348,7 +348,7 @@ static ssize_t lnb_sysfs_store(struct kobject *kobj, struct attribute *attr,
 
 	switch (la->id) {
 	case 0:
-		if (val > 3)
+		if (val > 4)
 			return -EINVAL;
 		lc->mode = val;
 		break;
@@ -416,6 +416,9 @@ static u32 tb100_select_tuner(struct tb100_fe_priv *priv)
 	u32 mode = hdev->lnb_conf.mode;
 	u32 want_bits = 0;
 	u32 i;
+
+	if (mode == 4)
+		return hdev->lnb_conf.default_tuner & 3;
 
 	/* Auf dem TB100 liegt RFIN1 am Gehäuse auf Tuner 3 (a8297@9 tctrl2) */
 	if (mode == 1 || mode == 2) {
@@ -534,6 +537,28 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 		return -ENODEV;
 	}
 
+	if (mode == 4) {
+		if (tuner >= 4)
+			tuner = 0;
+		priv->assigned_tuner = tuner;
+		mxl5xx_set_tuner(priv->inner_fe, tuner);
+		slot = &hdev->tuners[tuner];
+		mutex_lock(&slot->lock);
+		if (!slot->active) {
+			if (slot->tctrl && slot->tctrl->parent)
+				((struct a8297_dev *)slot->tctrl->parent)->voltage_boost =
+					hdev->lnb_conf.voltage_boost;
+			a8297_set_voltage_hw(slot->tctrl, SEC_VOLTAGE_13);
+			ret = mxl5xx_enable_tuner_hw(priv->inner_fe, tuner, 1);
+			if (!ret) {
+				msleep(200);
+				slot->active = true;
+			}
+		}
+		mutex_unlock(&slot->lock);
+		return ret;
+	}
+
 	if (tuner >= 4)
 		tuner = 0;
 
@@ -636,8 +661,31 @@ static int tb100_fe_init(struct dvb_frontend *fe)
 static int tb100_fe_set_voltage(struct dvb_frontend *fe, fe_sec_voltage_t voltage)
 {
         struct tb100_fe_priv *priv = fe->demodulator_priv;
+        struct tb100_hydra_dev *hdev = priv->hdev;
 
         priv->voltage = voltage;
+
+        if (hdev && hdev->lnb_conf.mode == 4 && voltage != SEC_VOLTAGE_OFF) {
+                u32 tuner = hdev->lnb_conf.default_tuner & 3;
+                struct tb100_tuner_slot *slot = &hdev->tuners[tuner];
+                int ret = 0;
+
+                mutex_lock(&slot->lock);
+                if (!slot->active) {
+                        if (slot->tctrl && slot->tctrl->parent)
+                                ((struct a8297_dev *)slot->tctrl->parent)->voltage_boost =
+                                        hdev->lnb_conf.voltage_boost;
+                        ret = mxl5xx_enable_tuner_hw(priv->inner_fe, tuner, 1);
+                        if (!ret) {
+                                msleep(200);
+                                slot->active = true;
+                        }
+                }
+                if (!ret && slot->tctrl)
+                        ret = a8297_set_voltage_hw(slot->tctrl, voltage);
+                mutex_unlock(&slot->lock);
+                return ret;
+        }
 
         /* Bei SEC_VOLTAGE_OFF direkt abschalten, falls kein anderer Demod den Tuner nutzt */
         if (voltage == SEC_VOLTAGE_OFF) {
@@ -871,11 +919,24 @@ static int tb100_fe_diseqc_send_master_cmd(struct dvb_frontend *fe,
 					   struct dvb_diseqc_master_cmd *cmd)
 {
 	struct tb100_fe_priv *priv = fe->demodulator_priv;
+	struct tb100_hydra_dev *hdev = priv->hdev;
 
 	if (!cmd || cmd->msg_len > sizeof(priv->last_cmd.msg))
 		return -EINVAL;
 	memcpy(&priv->last_cmd, cmd, sizeof(*cmd));
 	priv->has_diseqc_cmd = true;
+
+	if (hdev && hdev->lnb_conf.mode == 4) {
+		u32 tuner = hdev->lnb_conf.default_tuner & 3;
+		struct tb100_tuner_slot *slot = &hdev->tuners[tuner];
+		int ret;
+
+		mutex_lock(&slot->lock);
+		mxl5xx_set_tone_hw(priv->inner_fe, tuner, SEC_TONE_OFF);
+		ret = mxl5xx_diseqc_cmd(priv->inner_fe, tuner, cmd);
+		mutex_unlock(&slot->lock);
+		return ret;
+	}
 	return 0;
 }
 
