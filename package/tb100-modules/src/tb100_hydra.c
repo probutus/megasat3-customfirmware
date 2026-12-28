@@ -42,6 +42,9 @@ struct lnb_conf_state {
 	u32 voltage_boost;
 	u32 default_tuner;
 	u32 active_ports;
+        u32 uni_dsq_id;
+        u32 uni_opmode;
+        u32 uni_a8297_r1;
 };
 
 #define MAX_HYDRA_DEVS 4
@@ -331,6 +334,12 @@ static ssize_t lnb_sysfs_show(struct kobject *kobj, struct attribute *attr, char
 		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->default_tuner);
 	case 8:
 		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->active_ports);
+	case 9:
+		return scnprintf(buf, PAGE_SIZE, "%u\n", lc->uni_dsq_id);
+        case 10:
+                return scnprintf(buf, PAGE_SIZE, "%u\n", lc->uni_opmode);
+        case 11:
+                return scnprintf(buf, PAGE_SIZE, "%u\n", lc->uni_a8297_r1);
 	default:
 		return -EINVAL;
 	}
@@ -370,6 +379,15 @@ static ssize_t lnb_sysfs_store(struct kobject *kobj, struct attribute *attr,
 	case 8:
 		lc->active_ports = val & 0xf;
 		break;
+	case 9:
+		lc->uni_dsq_id = val & 3;
+		break;
+        case 10:
+                lc->uni_opmode = val ? 1 : 0;
+                break;
+        case 11:
+                lc->uni_a8297_r1 = val & 0xff;
+                break;
 	default:
 		return -EINVAL;
 	}
@@ -390,7 +408,10 @@ static struct lnb_sysfs_attr attr_diseqc = { .attr = { .name = "diseqc_only", .m
 static struct lnb_sysfs_attr attr_boost = { .attr = { .name = "voltage_boost", .mode = 0644 }, .id = 6 };
 static struct lnb_sysfs_attr attr_default = { .attr = { .name = "default_tuner", .mode = 0644 }, .id = 7 };
 static struct lnb_sysfs_attr attr_active = { .attr = { .name = "active_ports", .mode = 0644 }, .id = 8 };
+static struct lnb_sysfs_attr attr_uni_dsq_id = { .attr = { .name = "uni_dsq_id", .mode = 0644 }, .id = 9 };
 
+static struct lnb_sysfs_attr attr_uni_opmode = { .attr = { .name = "uni_opmode", .mode = 0644 }, .id = 10 };
+static struct lnb_sysfs_attr attr_uni_a8297_r1 = { .attr = { .name = "uni_a8297_r1", .mode = 0644 }, .id = 11 };
 static struct attribute *lnb_default_attrs[] = {
 	&attr_mode.attr,
 	&attr_rfin0.attr,
@@ -401,7 +422,10 @@ static struct attribute *lnb_default_attrs[] = {
 	&attr_boost.attr,
 	&attr_default.attr,
 	&attr_active.attr,
-	NULL,
+	&attr_uni_dsq_id.attr,
+        &attr_uni_opmode.attr,
+        &attr_uni_a8297_r1.attr,
+        NULL,
 };
 
 static struct kobj_type lnb_ktype = {
@@ -549,6 +573,7 @@ static int tb100_apply_lnb_and_tuner(struct tb100_fe_priv *priv)
 				((struct a8297_dev *)slot->tctrl->parent)->voltage_boost =
 					hdev->lnb_conf.voltage_boost;
 			a8297_set_voltage_hw(slot->tctrl, SEC_VOLTAGE_13);
+			a8297_verify_ok(slot->tctrl, false);
 			ret = mxl5xx_enable_tuner_hw(priv->inner_fe, tuner, 1);
 			if (!ret) {
 				msleep(200);
@@ -665,24 +690,35 @@ static int tb100_fe_set_voltage(struct dvb_frontend *fe, fe_sec_voltage_t voltag
 
         priv->voltage = voltage;
 
-        if (hdev && hdev->lnb_conf.mode == 4 && voltage != SEC_VOLTAGE_OFF) {
+        if (hdev && hdev->lnb_conf.mode == 4) {
                 u32 tuner = hdev->lnb_conf.default_tuner & 3;
                 struct tb100_tuner_slot *slot = &hdev->tuners[tuner];
                 int ret = 0;
+
+                if (voltage == SEC_VOLTAGE_OFF)
+                        return 0;
+
+                priv->assigned_tuner = tuner;
+                mxl5xx_set_tuner(priv->inner_fe, tuner);
 
                 mutex_lock(&slot->lock);
                 if (!slot->active) {
                         if (slot->tctrl && slot->tctrl->parent)
                                 ((struct a8297_dev *)slot->tctrl->parent)->voltage_boost =
                                         hdev->lnb_conf.voltage_boost;
+                        a8297_set_voltage_hw(slot->tctrl, SEC_VOLTAGE_13);
+                        a8297_verify_ok(slot->tctrl, false);
                         ret = mxl5xx_enable_tuner_hw(priv->inner_fe, tuner, 1);
                         if (!ret) {
                                 msleep(200);
                                 slot->active = true;
                         }
                 }
-                if (!ret && slot->tctrl)
+                if (!ret && slot->tctrl) {
                         ret = a8297_set_voltage_hw(slot->tctrl, voltage);
+                        if (!ret && voltage == SEC_VOLTAGE_18)
+                                ret = a8297_verify_ok(slot->tctrl, false);
+                }
                 mutex_unlock(&slot->lock);
                 return ret;
         }
@@ -931,10 +967,26 @@ static int tb100_fe_diseqc_send_master_cmd(struct dvb_frontend *fe,
 		struct tb100_tuner_slot *slot = &hdev->tuners[tuner];
 		int ret;
 
+		priv->assigned_tuner = tuner;
+		mxl5xx_set_tuner(priv->inner_fe, tuner);
+		pr_info("tb100_unicable: tuner=%u len=%u msg=%02x %02x %02x %02x %02x\n",
+			tuner, cmd->msg_len, cmd->msg[0], cmd->msg[1],
+			cmd->msg[2], cmd->msg[3], cmd->msg[4]);
+
 		mutex_lock(&slot->lock);
-		mxl5xx_set_tone_hw(priv->inner_fe, tuner, SEC_TONE_OFF);
-		ret = mxl5xx_diseqc_cmd(priv->inner_fe, tuner, cmd);
-		mutex_unlock(&slot->lock);
+                if (slot->tctrl && slot->tctrl->parent) {
+                        u8 r1 = hdev->lnb_conf.uni_a8297_r1 & 0xff;
+                        if (slot->tctrl->channel & 1)
+                                r1 = (r1 & 0x0f) << 4;
+                        a8297_write_reg1(slot->tctrl->parent, r1);
+                }
+                mxl5xx_config_diseqc_hw(priv->inner_fe, hdev->lnb_conf.uni_dsq_id & 3,
+                                       hdev->lnb_conf.uni_opmode);
+                mxl5xx_set_tone_hw(priv->inner_fe, hdev->lnb_conf.uni_dsq_id & 3, SEC_TONE_OFF);
+                ret = mxl5xx_diseqc_cmd(priv->inner_fe, hdev->lnb_conf.uni_dsq_id & 3, cmd);
+                if (!ret)
+                        msleep(100);
+                mutex_unlock(&slot->lock);
 		return ret;
 	}
 	return 0;
@@ -1028,6 +1080,9 @@ int hydra_device_register(struct i2c_adapter *adap, u8 addr, struct hydra_dev_cf
 	hdev->lnb_conf.voltage_boost = 0;
 	hdev->lnb_conf.default_tuner = 0;
 	hdev->lnb_conf.active_ports = 0;
+        hdev->lnb_conf.uni_dsq_id = 0;
+        hdev->lnb_conf.uni_opmode = 0;
+        hdev->lnb_conf.uni_a8297_r1 = 3;
 
 	/* Chip-Version auslesen (1 = A1, 2 = B0) */
 	if (mxl5xx_get_chipversion(adap, addr, &chipver) == 0)

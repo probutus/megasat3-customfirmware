@@ -1294,6 +1294,31 @@ typedef struct {
 	u32 toneBurst;
 } MXL_HYDRA_DISEQC_TX_MSG_T;
 
+int mxl5xx_config_diseqc_hw(struct dvb_frontend *fe, u32 tuner, u32 op_mode)
+{
+	struct mxl *state = fe->demodulator_priv;
+	MXL58x_DSQ_OP_MODE_T diseqcMsg;
+	u8 cmdSize = sizeof(diseqcMsg);
+	u8 cmdBuff[MXL_HYDRA_OEM_MAX_CMD_BUFF_LEN];
+	int ret;
+
+	if (!state || tuner >= 4)
+		return -EINVAL;
+
+	diseqcMsg.diseqcId = tuner;
+	diseqcMsg.centerFreq = MXL_HYDRA_DISEQC_CARRIER_FREQ_22KHZ;
+	diseqcMsg.version = MXL_HYDRA_DISEQC_1_X;
+	diseqcMsg.opMode = op_mode ? MXL_HYDRA_DISEQC_TONE_MODE : MXL_HYDRA_DISEQC_ENVELOPE_MODE;
+
+	BUILD_HYDRA_CMD(MXL_HYDRA_DISEQC_CFG_MSG_CMD,
+	                MXL_CMD_WRITE, cmdSize, &diseqcMsg, cmdBuff);
+	ret = send_command(state, cmdSize + MXL_HYDRA_CMD_HEADER_SIZE, &cmdBuff[0]);
+	if (!ret)
+		state->base->diseqc_init_done[tuner] = 1;
+	pr_info("mxl5xx_config_diseqc_hw: id=%u opMode=%u ret=%d\n", tuner, diseqcMsg.opMode, ret);
+	return ret;
+}
+
 int mxl5xx_diseqc_cmd(struct dvb_frontend *fe, u32 tuner,
                       struct dvb_diseqc_master_cmd *cmd)
 {
@@ -1320,6 +1345,7 @@ int mxl5xx_diseqc_cmd(struct dvb_frontend *fe, u32 tuner,
 	if (cmd->msg_len >= 4 && cmd->msg[0] == 0xe0 && cmd->msg[1] == 0x10 && cmd->msg[2] == 0x38)
 		diseqcSendMsg.toneBurst = (cmd->msg[3] & 0x04) ? 2 : 1;
 	memcpy(diseqcSendMsg.diseqcMsg, cmd->msg, cmd->msg_len);
+        flip_data_in_dword(32, diseqcSendMsg.diseqcMsg);
 
 	BUILD_HYDRA_CMD(MXL_HYDRA_DISEQC_MSG_CMD,
 			MXL_CMD_WRITE, cmdSize, &diseqcSendMsg, cmdBuff);
