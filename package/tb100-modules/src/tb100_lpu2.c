@@ -1,548 +1,589 @@
-/*
- * TB100 LPU skeleton – with get_next_chunk and DMA slot handling.
- *
- * Based on disassembly of lpu_start_session and lpu_get_next_chunk
- * and earlier analysis (256 slots of 0x14 bytes, done = (status & 0x18) == 8).
- */
 #include <linux/module.h>
 #include <linux/kernel.h>
-#include <linux/slab.h>
-#include <linux/mutex.h>
-#include <linux/delay.h>
+#include <linux/types.h>
+#include <linux/mm.h>
 #include <linux/dma-mapping.h>
+#include <linux/mutex.h>
+#include <linux/wait.h>
+#include <linux/sched.h>
+#include <linux/jiffies.h>
+#include <linux/slab.h>
 #include <linux/fs.h>
 #include <linux/poll.h>
-#include <linux/mm.h>
-#include <linux/splice.h>
+#include <linux/uaccess.h>
+static inline unsigned long tb100_copy_to_user(void __user *to, const void *from, unsigned long n)
+{
+	if (!access_ok(VERIFY_WRITE, to, n))
+		return n;
+	memcpy((__force void *)to, from, n);
+	return 0;
+}
 
-extern int tb100_sp_create_zc_session(void *ptr, u32 value, u32 size);
-extern int tb100_sp_delete_session(u32 session_id);
-extern int tb100_sp_add_filter(u32 session_id, void *filter);
-extern int tb100_sp_start_session(u32 session_id);
-extern int tb100_sp_stop_session(u32 session_id);
-extern int tb100_sp_add_zc_dma_req(void *req);
-extern int tb100_sp_query_zc_dma_req(void *req);
-struct sp_event;   /* forward */
-extern int tb100_sp_event_handler_register(void (*handler)(void *priv, struct sp_event *ev), void *priv);
+static inline unsigned long tb100_copy_from_user(void *to, const void __user *from, unsigned long n)
+{
+	if (!access_ok(VERIFY_READ, from, n))
+		return n;
+	memcpy(to, (__force const void *)from, n);
+	return 0;
+}
 
-#define LPU_SLOT_COUNT  8
-#define LPU_PAGE_SIZE   0x2000          /* 8 KiB as seen in alloc calls */
+#undef copy_to_user
+#undef copy_from_user
+#define copy_to_user(to, from, n)	tb100_copy_to_user((to), (from), (n))
+#define copy_from_user(to, from, n)	tb100_copy_from_user((to), (from), (n))
 
-struct lpu_slot {
-	void *page;             /* +0x00 */
-	void *virt;             /* +0x04 */
-	u32   dma_addr;         /* +0x08 */
-	u32   len;              /* +0x0c */
-	u32   status;           /* +0x10 */
-} __packed;
+#include <linux/ioctl.h>
+#include <linux/platform_device.h>
+#include "dvbdev.h"
 
-struct lpu_filter {
-	u8  type;
-	u16 pid;
-	u16 flags;
-} __packed;
+#define LPU_RING_SLOTS      256
+#define LPU_DMA_PAGE_SZ     0x2000
+#define LPU_DEF_CHUNK       0x1f94
 
-struct lpu_dma_req {
-	void *page;
-	u32   dma_addr;
-	s32   ret;
-	u32   field12;
-	u32   field16;
+#define LPU_IOC_RESET       0x4c33
+#define LPU_IOC_START       0x4c36
+#define LPU_IOC_GET_CFG     0x80044c3c
+#define LPU_IOC_SET_CFG     0x40044c3b
+#define LPU_IOC_MMAP_SETUP  0x40044c3d
+
+struct lpu_dma_slot {
+	struct page *pg;
+	void *kaddr;
+	dma_addr_t bus_addr;
+	void *hw_lli;
+	u32 valid_bytes;
+	u32 state;
 };
 
-struct lpu_ctx {
-	void *adapter;
-	void *fe;
-	u32 flags;
-	u32 session_id;
-	u32 state_flags;
-	bool session_valid;         /* true once create succeeded */
-	void *session_ctx;
-	u32 zc_value;
+struct tb100_lpu_ctx {
+	void *sp_dev;
+	struct device *dev;
+	struct dvb_adapter *adap;
+	struct dvb_device *dvbdev;
+	int zc_sess_id;
+	bool running;
+	bool in_use;
+	bool mmap_enabled;
 	struct mutex lock;
-	struct lpu_slot slots[LPU_SLOT_COUNT];
-	int slot_count;
-	int consumer;           /* next slot to consume */
+	wait_queue_head_t wq;
+	u32 cfg_chunk;
+	u32 prod_idx;
+	u32 cons_idx;
+	u32 read_offset;
+	struct lpu_dma_slot slots[LPU_RING_SLOTS];
 };
 
-static struct lpu_ctx *g_lpu;
+/* Prototypen der exportierten Funktionen aus tb100_stream_proc_drv2.c */
+int tb100_sp_event_handler_register(void *cb, void *ctx);
+int tb100_sp_create_zc_session(void *dev_arg, u32 ring_count, void *event_cb);
+int tb100_sp_start_session(void *dev_arg, int sess_id);
+int tb100_sp_stop_session(void *dev_arg, int sess_id);
+int tb100_sp_delete_zc_session(void *dev_arg, int sess_id);
+int tb100_sp_delete_session(void *dev_arg, int sess_id);
+void *tb100_sp_add_zc_dma_req(void *dev_arg, int sess_id, u32 bus_addr, u32 len, u32 flags);
+void tb100_sp_free_zc_dma_req(void *dev_arg, int sess_id, void *lli);
+int tb100_sp_query_zc_dma_req(void *dev_arg, int sess_id, void *lli);
 
-static void lpu_event_handler(void *priv, void *ev)
+/* Reiht einen einzelnen 8-KB-Slot in die Hardware-DMA-Kette ein */
+static int lpu_arm_slot(struct tb100_lpu_ctx *ctx, u32 idx)
 {
-	struct lpu_ctx *ctx = priv;
-	struct {
-		u32 type;
-		u32 session_id;
-		u32 data[6];
-	} *e = ev;
+	struct lpu_dma_slot *s = &ctx->slots[idx];
+	void *lli;
 
-	pr_info("lpu: event type=0x%x session=%u data0=0x%x\n",
-		e->type, e->session_id, e->data[0]);
-
-	/* If this is a ZC-done event, mark the corresponding slot as done.
-	 * The original query just reads the local status; we set it here.
-	 */
-	if ((e->type & 0xff) == 1 && ctx && ctx->slot_count > 0) {
-		u32 idx = e->data[0] % ctx->slot_count;
-		ctx->slots[idx].status = 0x8;   /* done bit */
-		pr_info("lpu: marked slot %u as done\n", idx);
-	}
-}
-
-/* Allocate and submit DMA requests for the slots (simplified loop from start_session) */
-static int lpu_alloc_dma_slots(struct lpu_ctx *ctx)
-{
-	int i, ret;
-	struct lpu_dma_req req;
-
-	for (i = 0; i < LPU_SLOT_COUNT; i++) {
-		struct lpu_slot *s = &ctx->slots[i];
-
-		s->page = (void *)__get_free_pages(GFP_KERNEL, get_order(LPU_PAGE_SIZE));
-		if (!s->page) {
-			pr_err("lpu: failed to alloc page for slot %d\n", i);
+	if (!s->pg) {
+		s->pg = alloc_pages(GFP_KERNEL | __GFP_ZERO, 1); /* 2^1 * 4KB = 8KB */
+		if (!s->pg)
+			return -ENOMEM;
+		s->kaddr = page_address(s->pg);
+		s->bus_addr = dma_map_single(ctx->sp_dev, s->kaddr,
+					     LPU_DMA_PAGE_SZ, DMA_FROM_DEVICE);
+		if (dma_mapping_error(ctx->sp_dev, s->bus_addr)) {
+			__free_pages(s->pg, 1);
+			s->pg = NULL;
 			return -ENOMEM;
 		}
-		s->virt = s->page;
-		s->len = LPU_PAGE_SIZE;
-		s->status = 0;
-
-		/* Real DMA mapping */
-		s->dma_addr = dma_map_single(NULL, s->page, LPU_PAGE_SIZE, DMA_FROM_DEVICE);
-		if (dma_mapping_error(NULL, s->dma_addr)) {
-			pr_err("lpu: dma_map failed for slot %d\n", i);
-			free_pages((unsigned long)s->page, get_order(LPU_PAGE_SIZE));
-			s->page = NULL;
-			return -ENOMEM;
-		}
-		/* Ensure CPU cache is invalidated before device writes */
-		dma_sync_single_for_device(NULL, s->dma_addr, LPU_PAGE_SIZE, DMA_FROM_DEVICE);
-
-		memset(&req, 0, sizeof(req));
-		req.page = s->page;
-		req.dma_addr = s->dma_addr;
-		req.field12 = s->len;
-
-		ret = tb100_sp_add_zc_dma_req(&req);
-		if (ret < 0) {
-			pr_warn("lpu: add_zc_dma_req slot %d failed: %d\n", i, ret);
-			free_pages((unsigned long)s->page, get_order(LPU_PAGE_SIZE));
-			s->page = NULL;
-			continue;
-		}
-		s->status = req.ret;
-		pr_info("lpu: slot %d submitted (status=0x%x)\n", i, s->status);
 	}
-	ctx->slot_count = LPU_SLOT_COUNT;
+
+	dma_sync_single_for_device(ctx->sp_dev, s->bus_addr,
+				   LPU_DMA_PAGE_SZ, DMA_FROM_DEVICE);
+	s->valid_bytes = ctx->cfg_chunk;
+	s->state = 0;
+
+	lli = tb100_sp_add_zc_dma_req(ctx->sp_dev, ctx->zc_sess_id,
+				      (u32)s->bus_addr, ctx->cfg_chunk, 0);
+	if (IS_ERR(lli))
+		return PTR_ERR(lli);
+
+	s->hw_lli = lli;
 	return 0;
 }
 
-/* Simplified lpu_get_next_chunk – polls until a slot is done */
-static int lpu_get_next_chunk(struct lpu_ctx *ctx, void **buf, u32 *len)
+static void lpu_sp_event_cb(wait_queue_head_t *wq)
 {
-	int i, ret;
-	struct lpu_dma_req req;
-
-	if (!ctx->session_valid)
-		return -EINVAL;
-
-	for (i = 0; i < ctx->slot_count; i++) {
-		int idx = (ctx->consumer + i) % ctx->slot_count;
-		struct lpu_slot *s = &ctx->slots[idx];
-
-		if (!s->page)
-			continue;
-
-		/* Prefer locally set status (from event handler) */
-		if ((s->status & 0x18) == 8) {
-			dma_sync_single_for_cpu(NULL, s->dma_addr, s->len, DMA_FROM_DEVICE);
-			*buf = s->virt;
-			*len = s->len;
-			ctx->consumer = (idx + 1) % ctx->slot_count;
-			/* Reset status so it can be reused */
-			s->status = 0;
-			pr_info("lpu: chunk ready slot %d (local status)\n", idx);
-			return 0;
-		}
-
-		/* Fallback: query the SP */
-		memset(&req, 0, sizeof(req));
-		req.page = s->page;
-		req.dma_addr = s->dma_addr;
-
-		ret = tb100_sp_query_zc_dma_req(&req);
-		if (ret < 0)
-			continue;
-
-		s->status = req.ret;
-
-		if ((s->status & 0x18) == 8) {
-			dma_sync_single_for_cpu(NULL, s->dma_addr, s->len, DMA_FROM_DEVICE);
-			*buf = s->virt;
-			*len = s->len;
-			ctx->consumer = (idx + 1) % ctx->slot_count;
-			s->status = 0;
-			pr_info("lpu: chunk ready slot %d (query status=0x%x)\n", idx, req.ret);
-			return 0;
-		}
-	}
-	return -EAGAIN;
+	if (wq)
+		wake_up_interruptible(wq);
 }
 
-static int lpu_start_session(struct lpu_ctx *ctx)
+static int lpu_start_hw(struct tb100_lpu_ctx *ctx)
 {
-	int ret;
-	struct lpu_filter filt = { .type = 1, .pid = 0x100, .flags = 0xffff };
+	int ret, i;
 
-	pr_info("lpu: start_session\n");
+	if (ctx->running)
+		return 0;
 
-	ret = tb100_sp_event_handler_register(lpu_event_handler, ctx);
-	if (ret)
-		pr_warn("lpu: event_handler_register: %d\n", ret);
+	tb100_sp_event_handler_register(lpu_sp_event_cb, &ctx->wq);
 
-	ret = tb100_sp_create_zc_session(ctx->session_ctx, ctx->zc_value, 256);
-	if (ret < 0) {
-		pr_err("lpu: create_zc_session failed: %d\n", ret);
-		return ret;
-	}
-	ctx->session_id = ret;
-	ctx->session_valid = true;
-	pr_info("lpu: session id = %u\n", ctx->session_id);
-
-	ret = tb100_sp_add_filter(ctx->session_id, &filt);
+	ret = tb100_sp_create_zc_session(ctx->sp_dev, LPU_RING_SLOTS, lpu_sp_event_cb);
 	if (ret < 0)
-		pr_warn("lpu: add_filter: %d\n", ret);
-
-	ret = tb100_sp_start_session(ctx->session_id);
-	if (ret < 0) {
-		pr_err("lpu: start_session: %d\n", ret);
 		return ret;
+
+	ctx->zc_sess_id = ret;
+	ctx->prod_idx = 0;
+	ctx->cons_idx = 0;
+	ctx->read_offset = 0;
+
+	/* Alle 256 Slots allokieren und in den SRAM-LLI-Ring einreihen */
+	for (i = 0; i < LPU_RING_SLOTS; i++) {
+		ret = lpu_arm_slot(ctx, i);
+		if (ret < 0)
+			goto err_rollback;
 	}
-	ctx->state_flags |= 1;
 
-	/* Allocate and submit DMA slots */
-	ret = lpu_alloc_dma_slots(ctx);
-	if (ret)
-		pr_warn("lpu: dma slot alloc: %d\n", ret);
+	ret = tb100_sp_start_session(ctx->sp_dev, ctx->zc_sess_id);
+	if (ret < 0)
+		goto err_rollback;
 
-	pr_info("lpu: session started\n");
+	ctx->running = true;
 	return 0;
+
+err_rollback:
+	while (--i >= 0) {
+		struct lpu_dma_slot *s = &ctx->slots[i];
+		if (s->pg) {
+			dma_unmap_single(ctx->sp_dev, s->bus_addr,
+					 LPU_DMA_PAGE_SZ, DMA_FROM_DEVICE);
+			__free_pages(s->pg, 1);
+			s->pg = NULL;
+		}
+	}
+	tb100_sp_delete_zc_session(ctx->sp_dev, ctx->zc_sess_id);
+	return ret;
 }
 
-static void lpu_stop_session(struct lpu_ctx *ctx)
+static void lpu_stop_hw(struct tb100_lpu_ctx *ctx)
 {
 	int i;
 
-	if (!ctx->session_valid)
+	if (!ctx->running)
 		return;
 
-	pr_info("lpu: stop_session id=%u\n", ctx->session_id);
-	tb100_sp_stop_session(ctx->session_id);
-	tb100_sp_delete_session(ctx->session_id);
+	tb100_sp_stop_session(ctx->sp_dev, ctx->zc_sess_id);
 
-	for (i = 0; i < ctx->slot_count; i++) {
-		if (ctx->slots[i].page) {
-			dma_unmap_single(NULL, ctx->slots[i].dma_addr,
-					 LPU_PAGE_SIZE, DMA_FROM_DEVICE);
-			free_pages((unsigned long)ctx->slots[i].page,
-				   get_order(LPU_PAGE_SIZE));
-			ctx->slots[i].page = NULL;
+	for (i = 0; i < LPU_RING_SLOTS; i++) {
+		struct lpu_dma_slot *s = &ctx->slots[i];
+		if (s->hw_lli) {
+			tb100_sp_free_zc_dma_req(ctx->sp_dev, ctx->zc_sess_id, s->hw_lli);
+			s->hw_lli = NULL;
+		}
+		if (s->pg) {
+			dma_unmap_single(ctx->sp_dev, s->bus_addr,
+					 LPU_DMA_PAGE_SZ, DMA_FROM_DEVICE);
+			__free_pages(s->pg, 1);
+			s->pg = NULL;
 		}
 	}
-	ctx->slot_count = 0;
-	ctx->session_id = 0;
-	ctx->session_valid = false;
-	ctx->state_flags &= ~1;
+
+	tb100_sp_delete_zc_session(ctx->sp_dev, ctx->zc_sess_id);
+	tb100_sp_delete_session(ctx->sp_dev, ctx->zc_sess_id);
+	ctx->running = false;
 }
 
-static struct lpu_ctx *lpu_create(void *adapter, void *fe, u32 flags)
+/* Prüft, ob der aktuelle Consumer-Slot vom Stream-Prozessor abgeschlossen wurde */
+static int lpu_slot_ready(struct tb100_lpu_ctx *ctx, u32 idx)
 {
-	struct lpu_ctx *ctx;
-	printk(KERN_INFO "lpu: lpu_create called\n");
-	static u32 dummy_ctx[64];
+	struct lpu_dma_slot *s = &ctx->slots[idx];
+	int st;
 
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!s->hw_lli)
+		return 0;
+	if ((s->state & 0x18) == 8)
+		return 1;
+
+	st = tb100_sp_query_zc_dma_req(ctx->sp_dev, ctx->zc_sess_id, s->hw_lli);
+	if (st < 0)
+		return st;
+
+	s->state = (u32)st;
+	if (st & 0x10)
+		return -EIO; /* Hardware-FIFO-Overflow */
+	return ((st & 0x18) == 8) ? 1 : 0;
+}
+
+/* Demand-Paging Fault-Handler für echtes Zero-Copy via mmap() */
+static int tb100_lpu_fault(struct vm_area_struct *vma, struct vm_fault *vmf)
+{
+	struct tb100_lpu_ctx *ctx = vma->vm_private_data;
+	struct lpu_dma_slot *s;
+	u32 idx, valid_len;
+	int ret;
+
 	if (!ctx)
-		return NULL;
+		return VM_FAULT_SIGBUS;
 
-	mutex_init(&ctx->lock);
-	ctx->adapter = adapter;
-	ctx->fe = fe;
-	ctx->flags = flags;
-	ctx->session_ctx = dummy_ctx;
-	ctx->zc_value = 1;
+	mutex_lock(&ctx->lock);
 
-	return ctx;
-}
+	if (!ctx->running) {
+		ret = lpu_start_hw(ctx);
+		if (ret < 0) {
+			mutex_unlock(&ctx->lock);
+			return VM_FAULT_SIGBUS;
+		}
+	}
 
-struct lpu_ctx *tb100_dvblpu_create(void *adapter, void *fe, u32 flags)
-{
-	struct lpu_ctx *ctx;
-	printk(KERN_INFO "lpu: tb100_dvblpu_create called (adapter=%p fe=%p flags=0x%x)\n",
-	       adapter, fe, flags);
-	ctx = lpu_create(adapter, fe, flags);
-	printk(KERN_INFO "lpu: tb100_dvblpu_create returning %p\n", ctx);
-	return ctx;
-}
-EXPORT_SYMBOL(tb100_dvblpu_create);
+	idx = ctx->cons_idx;
 
-void tb100_dvblpu_destroy(struct lpu_ctx *ctx)
-{
-	if (!ctx)
-		return;
-	lpu_stop_session(ctx);
-	kfree(ctx);
-}
-EXPORT_SYMBOL(tb100_dvblpu_destroy);
+	/* Warten bis der nächste 8-KB-DMA-Deskriptor fertig ist */
+	while ((ret = lpu_slot_ready(ctx, idx)) == 0) {
+		mutex_unlock(&ctx->lock);
+		if (wait_event_interruptible_timeout(ctx->wq,
+				lpu_slot_ready(ctx, idx) != 0,
+				msecs_to_jiffies(20)) < 0)
+			return VM_FAULT_NOPAGE;
+		mutex_lock(&ctx->lock);
+	}
 
-/* -------------------------------------------------------------------------
- * File operations (stubs for /dev/dvb/adapterX/sec0)
- * ------------------------------------------------------------------------- */
+	if (ret < 0) {
+		mutex_unlock(&ctx->lock);
+		return VM_FAULT_SIGBUS;
+	}
 
-static int tb100_lpu_open(struct inode *inode, struct file *file)
-{
-	struct lpu_ctx *ctx = g_lpu;
-	printk(KERN_INFO "lpu: open (ctx=%p)\n", ctx);
-	if (!ctx)
-		return -ENODEV;
-	file->private_data = ctx;
+	s = &ctx->slots[idx];
+	dma_sync_single_for_cpu(ctx->sp_dev, s->bus_addr,
+				LPU_DMA_PAGE_SZ, DMA_FROM_DEVICE);
+
+	/* Längen-Metadaten an Offset 0x1ffc der 8-KB-Page eintragen */
+	valid_len = s->valid_bytes;
+	if (valid_len < 0x1ffc)
+		*(u32 *)((u8 *)s->kaddr + 0x1ffc) = valid_len;
+
+	/* LLI im SRAM freigeben & Slot-Ring weiterschalten */
+	tb100_sp_free_zc_dma_req(ctx->sp_dev, ctx->zc_sess_id, s->hw_lli);
+	s->hw_lli = NULL;
+	s->state = 0;
+
+	/* Page für Userspace-Mapping referenzieren (wird bei MADV_DONTNEED wieder freigegeben) */
+	get_page(s->pg);
+	vmf->page = s->pg;
+
+	/*
+	 * WICHTIG: Neue Page in diesen Ring-Slot einhängen, damit der Hardware-DMA
+	 * ohne Unterbrechung weiterläuft, während der Userspace vmf->page liest!
+	 */
+	__free_pages(s->pg, 1); /* gibt unsere Treiber-Referenz ab; VMA hält get_page() */
+	s->pg = NULL;
+	lpu_arm_slot(ctx, idx);
+
+	ctx->cons_idx = (idx + 1) % LPU_RING_SLOTS;
+	mutex_unlock(&ctx->lock);
 	return 0;
 }
 
-static int tb100_lpu_release(struct inode *inode, struct file *file)
-{
-	printk(KERN_INFO "lpu: release\n");
-	return 0;
-}
+static const struct vm_operations_struct tb100_lpu_vm_ops = {
+	.fault = tb100_lpu_fault,
+};
 
+/* Klassischer read()-Pfad (für Abwärtskompatibilität & Tests ohne mmap) */
 static ssize_t tb100_lpu_read(struct file *file, char __user *buf,
 			      size_t count, loff_t *ppos)
 {
-	struct lpu_ctx *ctx = file->private_data;
-	void *chunk;
-	u32 len;
+	struct tb100_lpu_ctx *ctx = file->private_data;
+	ssize_t copied = 0;
 	int ret;
 
-	printk(KERN_INFO "lpu: read (count=%zu)\n", count);
-
 	if (!ctx)
 		return -ENODEV;
 
-	ret = lpu_get_next_chunk(ctx, &chunk, &len);
-	if (ret)
-		return 0;   /* no data yet */
-
-	if (len > count)
-		len = count;
-
-	/* Avoid copy_to_user on this old ARC kernel (lp_end/lp_start asm issue) */
-	if (access_ok(VERIFY_WRITE, buf, len))
-		memcpy(buf, chunk, len);
-	else
-		return -EFAULT;
-
-	return len;
-}
-
-static long tb100_lpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
-{
-	struct lpu_ctx *ctx = file->private_data;
-	u32 val = 0;
-
-	printk(KERN_INFO "lpu: ioctl cmd=0x%x arg=%lx\n", cmd, arg);
-
-	if (!ctx)
-		return -ENODEV;
-
-	switch (cmd) {
-	case 0x40044c3d: /* LPU_IOC_RESET */
-		printk(KERN_INFO "lpu: LPU_IOC_RESET\n");
-		/* Original resets internal state; we just log */
-		return 0;
-
-	case 0x80044c3c: /* LPU_IOC_GET_CFG */
-		printk(KERN_INFO "lpu: LPU_IOC_GET_CFG\n");
-		/* Original returns a config word; we return 0 for now */
-		if (arg && access_ok(VERIFY_WRITE, (void __user *)arg, sizeof(val)))
-			memcpy((void *)arg, &val, sizeof(val));
-		else if (arg)
-			return -EFAULT;
-		return 0;
-
-	case 0x40044c3b: /* LPU_IOC_SET_CFG */
-		printk(KERN_INFO "lpu: LPU_IOC_SET_CFG\n");
-		/* Original stores a config value; we accept it */
-		return 0;
-
-	default:
-		printk(KERN_INFO "lpu: unknown ioctl 0x%x\n", cmd);
-		return -ENOTTY;
+	mutex_lock(&ctx->lock);
+	if (!ctx->running) {
+		ret = lpu_start_hw(ctx);
+		if (ret < 0) {
+			mutex_unlock(&ctx->lock);
+			return ret;
+		}
 	}
-}
 
+	while (copied < count) {
+		u32 idx = ctx->cons_idx;
+		struct lpu_dma_slot *s = &ctx->slots[idx];
+		u32 avail, to_copy;
+
+		ret = lpu_slot_ready(ctx, idx);
+		if (ret == 0) {
+			if (copied > 0 || (file->f_flags & O_NONBLOCK)) {
+				if (copied == 0)
+					copied = -EAGAIN;
+				break;
+			}
+			mutex_unlock(&ctx->lock);
+			if (wait_event_interruptible_timeout(ctx->wq,
+					lpu_slot_ready(ctx, idx) != 0,
+					msecs_to_jiffies(20)) < 0)
+				return -ERESTARTSYS;
+			mutex_lock(&ctx->lock);
+			continue;
+		}
+		if (ret < 0) {
+			if (copied == 0)
+				copied = ret;
+			break;
+		}
+
+		dma_sync_single_for_cpu(ctx->sp_dev, s->bus_addr,
+					LPU_DMA_PAGE_SZ, DMA_FROM_DEVICE);
+
+		avail = s->valid_bytes - ctx->read_offset;
+		to_copy = min_t(u32, avail, (u32)(count - copied));
+
+		if (copy_to_user(buf + copied, (u8 *)s->kaddr + ctx->read_offset, to_copy)) {
+			if (copied == 0)
+				copied = -EFAULT;
+			break;
+		}
+
+		copied += to_copy;
+		ctx->read_offset += to_copy;
+
+		if (ctx->read_offset >= s->valid_bytes) {
+			ctx->read_offset = 0;
+			tb100_sp_free_zc_dma_req(ctx->sp_dev, ctx->zc_sess_id, s->hw_lli);
+			s->hw_lli = NULL;
+			lpu_arm_slot(ctx, idx);
+			ctx->cons_idx = (idx + 1) % LPU_RING_SLOTS;
+		}
+	}
+
+	mutex_unlock(&ctx->lock);
+	return copied;
+}
 static unsigned int tb100_lpu_poll(struct file *file, poll_table *wait)
 {
-	struct lpu_ctx *ctx = file->private_data;
+	struct tb100_lpu_ctx *ctx = file->private_data;
 	unsigned int mask = 0;
-
-	printk(KERN_INFO "lpu: poll\n");
 
 	if (!ctx)
 		return POLLERR;
 
-	/* For now always report readable so the pump thread doesn't block forever */
-	mask |= POLLIN | POLLRDNORM;
+	poll_wait(file, &ctx->wq, wait);
+
+	mutex_lock(&ctx->lock);
+	if (!ctx->running) {
+		if (lpu_start_hw(ctx) < 0) {
+			mutex_unlock(&ctx->lock);
+			return POLLERR;
+		}
+	}
+
+	if (lpu_slot_ready(ctx, ctx->cons_idx) > 0)
+		mask |= POLLIN | POLLRDNORM;
+	mutex_unlock(&ctx->lock);
+
 	return mask;
 }
 
 static int tb100_lpu_mmap(struct file *file, struct vm_area_struct *vma)
 {
-	printk(KERN_INFO "lpu: mmap (offset=%lx size=%lu)\n",
-	       vma->vm_pgoff << PAGE_SHIFT,
-	       vma->vm_end - vma->vm_start);
+	struct tb100_lpu_ctx *ctx = file->private_data;
 
-	/* Original maps DMA pages; we reject for now */
-	return -EINVAL;
-}
+	if (!ctx)
+		return -ENODEV;
 
-/* -------------------------------------------------------------------------
- * Additional file operations (reconstructed)
- * ------------------------------------------------------------------------- */
+	/* Verhindert mmap(), falls bereits ein klassischer read()-Offset aktiv ist */
+	if (ctx->read_offset != 0)
+		return -EBUSY;
 
-static int tb100_lpu_release_page(struct pipe_inode_info *pipe, struct pipe_buffer *buf)
-{
-	printk(KERN_INFO "lpu: release_page\n");
-	/* Original is mostly a nop or simple page put; we do nothing */
+	vma->vm_private_data = ctx;
+	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
+	vma->vm_ops = &tb100_lpu_vm_ops;
+
 	return 0;
 }
 
-static unsigned int tb100_lpu_poll_checker(struct file *file, poll_table *wait)
+static long tb100_lpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	printk(KERN_INFO "lpu: poll_checker\n");
-	/* Original checks internal state; we just call the normal poll */
-	return tb100_lpu_poll(file, wait);
-}
+	struct tb100_lpu_ctx *ctx = file->private_data;
+	u32 val;
+	int ret = 0;
 
-static ssize_t tb100_lpu_splice_read(struct file *file, loff_t *ppos,
-				     struct pipe_inode_info *pipe, size_t len,
-				     unsigned int flags)
-{
-	printk(KERN_INFO "lpu: splice_read (len=%zu)\n", len);
-	/* Original splices DMA pages into the pipe.
-	 * For now fall back to a simple read into a temporary buffer.
-	 */
-	return -EINVAL;
-}
+	if (!ctx)
+		return -ENODEV;
 
-static const struct file_operations tb100_lpu_fops = {
-	.owner          = THIS_MODULE,
-	.open           = tb100_lpu_open,
-	.release        = tb100_lpu_release,
-	.read           = tb100_lpu_read,
-	.poll           = tb100_lpu_poll,
-	.mmap           = tb100_lpu_mmap,
-	.unlocked_ioctl = tb100_lpu_ioctl,
-	.splice_read    = tb100_lpu_splice_read,
-};
+	mutex_lock(&ctx->lock);
 
-/* Expose fops so the adapter can use them if needed */
-const struct file_operations *tb100_lpu_get_fops(void)
-{
-	return &tb100_lpu_fops;
-}
-EXPORT_SYMBOL(tb100_lpu_get_fops);
-/* -------------------------------------------------------------------------
- * Session data (reconstructed from disassembly)
- * ------------------------------------------------------------------------- */
+	switch (cmd) {
+	case LPU_IOC_RESET:
+		if (ctx->running)
+			lpu_stop_hw(ctx);
+		ctx->cfg_chunk = LPU_DEF_CHUNK;
+		ctx->mmap_enabled = false;
+		ctx->read_offset = 0;
+		break;
 
-extern int tb100_sp_set_session_data(u32 session_id, void *data, u16 len);
-extern int tb100_sp_get_session_data(u32 session_id, void *data, u16 *len);
+	case LPU_IOC_GET_CFG:
+		val = ctx->cfg_chunk;
+		if (ctx->mmap_enabled)
+			val |= 0x10000000;
+		if (arg && copy_to_user((void __user *)arg, &val, sizeof(val)))
+			ret = -EFAULT;
+		break;
 
-static int lpu_set_session_data(struct lpu_ctx *ctx, const void *data, u16 len)
-{
-	u8 buf[8];
-	int ret;
+	case LPU_IOC_SET_CFG:
+		if (ctx->running && (arg & 0x10000000)) {
+			ret = -EBUSY;
+			break;
+		}
+		val = (u32)(arg & 0x00ffffff);
+		if (val == 0)
+			val = LPU_DEF_CHUNK;
+		if (val > 0x1ffc)
+			val = 0x1ffc;
+		ctx->cfg_chunk = val;
+		ctx->mmap_enabled = (arg & 0x10000000) ? true : false;
+		break;
 
-	if (!ctx || !ctx->session_valid)
-		return -EINVAL;
+	case LPU_IOC_MMAP_SETUP:
+		if (ctx->running || arg > 2) {
+			ret = -EINVAL;
+			break;
+		}
+		ctx->mmap_enabled = true;
+		ctx->cfg_chunk = LPU_DEF_CHUNK;
+		break;
 
-	printk(KERN_INFO "lpu: set_session_data id=%u len=%u\n", ctx->session_id, len);
+	case LPU_IOC_START:
+		ret = lpu_start_hw(ctx);
+		break;
 
-	memset(buf, 0, sizeof(buf));
-	if (len > 4)
-		len = 4;
-	if (data)
-		memcpy(buf + 2, data, len);
+	default:
+		ret = -ENOTTY;
+		break;
+	}
 
-	ret = tb100_sp_set_session_data(ctx->session_id, buf + 2, len);
+	mutex_unlock(&ctx->lock);
 	return ret;
 }
 
-static int lpu_get_session_data(struct lpu_ctx *ctx, void *data, u16 *len)
+static int tb100_lpu_open(struct inode *inode, struct file *file)
 {
-	u8 buf[16];
-	u16 out_len = sizeof(buf);
+	struct dvb_device *dvbdev = file->private_data;
+	struct tb100_lpu_ctx *ctx = dvbdev ? dvbdev->priv : NULL;
+
+	if (!ctx)
+		return -ENODEV;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->in_use) {
+		mutex_unlock(&ctx->lock);
+		return -EBUSY;
+	}
+	ctx->in_use = true;
+	file->private_data = ctx;
+	mutex_unlock(&ctx->lock);
+
+	return 0;
+}
+
+static int tb100_lpu_release(struct inode *inode, struct file *file)
+{
+	struct tb100_lpu_ctx *ctx = file->private_data;
+
+	if (!ctx)
+		return 0;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->running)
+		lpu_stop_hw(ctx);
+	ctx->in_use = false;
+	mutex_unlock(&ctx->lock);
+
+	return 0;
+}
+
+static const struct file_operations tb100_lpu_fops = {
+	.owner		= THIS_MODULE,
+	.open		= tb100_lpu_open,
+	.release	= tb100_lpu_release,
+	.read		= tb100_lpu_read,
+	.poll		= tb100_lpu_poll,
+	.mmap		= tb100_lpu_mmap,
+	.unlocked_ioctl	= tb100_lpu_ioctl,
+	.llseek		= noop_llseek,
+};
+
+static struct dvb_device dvbdev_sec = {
+	.priv		= NULL,
+	.users		= 1,
+	.readers	= 1,
+	.writers	= 1,
+	.fops		= &tb100_lpu_fops,
+};
+
+/*
+ * Wird von tb100_adapter.c aufgerufen:
+ * tb100_dvblpu_create(priv->dvb_adapter, sp_pdev, tsin_port + 0x10, tsin_port + 0x10)
+ */
+struct tb100_lpu_ctx *tb100_dvblpu_create(struct dvb_adapter *adap,
+					  struct platform_device *sp_pdev,
+					  u32 param3, u32 param4)
+{
+	struct tb100_lpu_ctx *ctx;
 	int ret;
 
-	if (!ctx || !ctx->session_valid || !len)
-		return -EINVAL;
+	if (!adap)
+		return NULL;
 
-	printk(KERN_INFO "lpu: get_session_data id=%u\n", ctx->session_id);
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return NULL;
 
-	ret = tb100_sp_get_session_data(ctx->session_id, buf, &out_len);
-	if (ret)
-		return ret;
+	ctx->adap = adap;
+	ctx->sp_dev = sp_pdev ? &sp_pdev->dev : NULL;
+	ctx->zc_sess_id = -1;
+	ctx->cfg_chunk = LPU_DEF_CHUNK;
+	mutex_init(&ctx->lock);
+	init_waitqueue_head(&ctx->wq);
 
-	if (*len > out_len)
-		*len = out_len;
-	if (data)
-		memcpy(data, buf, *len);
-
-	return 0;
-}
-
-static void lpu_test_chunk(struct lpu_ctx *ctx)
-{
-	void *buf;
-	u32 len;
-	int ret, tries = 5;
-
-	while (tries--) {
-		ret = lpu_get_next_chunk(ctx, &buf, &len);
-		if (ret == 0) {
-			pr_info("lpu: got chunk %p len=%u\n", buf, len);
-			return;
-		}
-		msleep(100);
+	ret = dvb_register_device(adap, &ctx->dvbdev, &dvbdev_sec,
+				  ctx, DVB_DEVICE_SEC);
+	if (ret < 0) {
+		kfree(ctx);
+		return NULL;
 	}
-	pr_info("lpu: no chunk ready yet\n");
-}
 
-static int __init lpu_init(void)
+	dev_info(adap->device, "TB100 LPU registered /dev/dvb/adapter%d/sec0 (Zero-Copy ready)\n",
+		 adap->num);
+	return ctx;
+}
+EXPORT_SYMBOL(tb100_dvblpu_create);
+
+int tb100_dvblpu_destroy(struct tb100_lpu_ctx *ctx)
 {
-	pr_info("lpu: skeleton loaded\n");
-	g_lpu = lpu_create(NULL, NULL, 0);
-	if (!g_lpu)
-		return -ENOMEM;
+	if (!ctx)
+		return -ENODEV;
 
-	if (lpu_start_session(g_lpu) == 0)
-		lpu_test_chunk(g_lpu);
+	mutex_lock(&ctx->lock);
+	if (ctx->running)
+		lpu_stop_hw(ctx);
+	mutex_unlock(&ctx->lock);
 
-	return 0;
+	if (ctx->dvbdev)
+		dvb_unregister_device(ctx->dvbdev);
+
+	kfree(ctx);
+        return 0;
 }
-
-static void __exit lpu_exit(void)
-{
-	if (g_lpu) {
-		tb100_dvblpu_destroy(g_lpu);
-		g_lpu = NULL;
-	}
-	pr_info("lpu: skeleton unloaded\n");
-}
-
-module_init(lpu_init);
-module_exit(lpu_exit);
+EXPORT_SYMBOL(tb100_dvblpu_destroy);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("TB100 LPU skeleton with get_next_chunk");
+MODULE_DESCRIPTION("Abilis TB100 DVB LPU Driver with 8KB Demand-Paging Zero-Copy");
 MODULE_AUTHOR("reconstructed");
+
