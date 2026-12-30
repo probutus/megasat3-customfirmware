@@ -30,6 +30,7 @@ int mxl5xx_diseqc_cmd(struct dvb_frontend *fe, u32 tuner,
 		      struct dvb_diseqc_master_cmd *cmd);
 int mxl5xx_diseqc_burst(struct dvb_frontend *fe, u32 tuner,
 			fe_sec_mini_cmd_t burst);
+int mxl5xx_config_diseqc_hw(struct dvb_frontend *fe, u32 tuner, u32 op_mode);
 int mxl5xx_set_tone_hw(struct dvb_frontend *fe, u32 tuner,
 		       fe_sec_tone_mode_t tone);
 int mxl5xx_get_chipversion(struct i2c_adapter *i2c, u8 adr, u32 *chipver);

@@ -952,41 +952,73 @@ static int tb100_fe_set_tone(struct dvb_frontend *fe, fe_sec_tone_mode_t tone)
 }
 
 static int tb100_fe_diseqc_send_master_cmd(struct dvb_frontend *fe,
-					   struct dvb_diseqc_master_cmd *cmd)
+					  struct dvb_diseqc_master_cmd *cmd)
 {
 	struct tb100_fe_priv *priv = fe->demodulator_priv;
 	struct tb100_hydra_dev *hdev = priv->hdev;
 
-	if (!cmd || cmd->msg_len > sizeof(priv->last_cmd.msg))
-		return -EINVAL;
-	memcpy(&priv->last_cmd, cmd, sizeof(*cmd));
-	priv->has_diseqc_cmd = true;
-
-	if (hdev && hdev->lnb_conf.mode == 4) {
+	if (hdev->lnb_conf.mode == 4) {
 		u32 tuner = hdev->lnb_conf.default_tuner & 3;
+		u32 dsq_id = hdev->lnb_conf.uni_dsq_id & 3;
 		struct tb100_tuner_slot *slot = &hdev->tuners[tuner];
 		int ret;
 
 		priv->assigned_tuner = tuner;
 		mxl5xx_set_tuner(priv->inner_fe, tuner);
-		pr_info("tb100_unicable: tuner=%u len=%u msg=%02x %02x %02x %02x %02x\n",
-			tuner, cmd->msg_len, cmd->msg[0], cmd->msg[1],
-			cmd->msg[2], cmd->msg[3], cmd->msg[4]);
+		pr_info("tb100_unicable: tuner=%u dsq=%u len=%u msg=%02x %02x %02x %02x %02x\n",
+			tuner, dsq_id, cmd->msg_len,
+			cmd->msg_len > 0 ? cmd->msg[0] : 0,
+			cmd->msg_len > 1 ? cmd->msg[1] : 0,
+			cmd->msg_len > 2 ? cmd->msg[2] : 0,
+			cmd->msg_len > 3 ? cmd->msg[3] : 0,
+			cmd->msg_len > 4 ? cmd->msg[4] : 0);
 
 		mutex_lock(&slot->lock);
-                if (slot->tctrl && slot->tctrl->parent) {
-                        u8 r1 = hdev->lnb_conf.uni_a8297_r1 & 0xff;
-                        if (slot->tctrl->channel & 1)
-                                r1 = (r1 & 0x0f) << 4;
-                        a8297_write_reg1(slot->tctrl->parent, r1);
-                }
-                mxl5xx_config_diseqc_hw(priv->inner_fe, hdev->lnb_conf.uni_dsq_id & 3,
-                                       hdev->lnb_conf.uni_opmode);
-                mxl5xx_set_tone_hw(priv->inner_fe, hdev->lnb_conf.uni_dsq_id & 3, SEC_TONE_OFF);
-                ret = mxl5xx_diseqc_cmd(priv->inner_fe, hdev->lnb_conf.uni_dsq_id & 3, cmd);
-                if (!ret)
-                        msleep(100);
-                mutex_unlock(&slot->lock);
+
+		/* 1. Sicherstellen, dass Tuner im MxL584 aktiv ist */
+		if (!slot->active) {
+			if (slot->tctrl && slot->tctrl->parent)
+				((struct a8297_dev *)slot->tctrl->parent)->voltage_boost =
+					hdev->lnb_conf.voltage_boost;
+			a8297_set_voltage_hw(slot->tctrl, SEC_VOLTAGE_13);
+			a8297_verify_ok(slot->tctrl, false);
+			ret = mxl5xx_enable_tuner_hw(priv->inner_fe, tuner, 1);
+			if (!ret) {
+				msleep(200);
+				slot->active = true;
+			}
+		}
+
+		/* 2. Fuer Unicable-Telegramm (EN 50494 / EN 50607) zwingend 18V anlegen */
+		if (slot->tctrl) {
+			a8297_set_voltage_hw(slot->tctrl, SEC_VOLTAGE_18);
+			a8297_verify_ok(slot->tctrl, false);
+			/* LNB-Mikrocontroller Boot-/Einschwingzeit nach 0V/13V -> 18V */
+			msleep(350);
+
+			if (slot->tctrl->parent) {
+				u8 r1 = hdev->lnb_conf.uni_a8297_r1 & 0x0f;
+				if (slot->tctrl->channel & 1)
+					r1 <<= 4;
+				a8297_write_reg1(slot->tctrl->parent, r1);
+			}
+		}
+
+		/* 3. DiSEqC-Hardware im MxL584 konfigurieren und 20 ms einschwingen */
+		mxl5xx_config_diseqc_hw(priv->inner_fe, dsq_id,
+					hdev->lnb_conf.uni_opmode);
+		msleep(20);
+
+		/* 4. Telegramm senden und 100 ms Uebertragung abwarten */
+		ret = mxl5xx_diseqc_cmd(priv->inner_fe, dsq_id, cmd);
+		if (!ret)
+			msleep(100);
+
+		/* 5. Nach dem Senden wieder auf 13V Ruhespannung absenken */
+		if (slot->tctrl)
+			a8297_set_voltage_hw(slot->tctrl, SEC_VOLTAGE_13);
+
+		mutex_unlock(&slot->lock);
 		return ret;
 	}
 	return 0;
