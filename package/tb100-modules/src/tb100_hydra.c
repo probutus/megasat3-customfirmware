@@ -778,7 +778,6 @@ static void tb100_fe_release(struct dvb_frontend *fe)
 		priv->inner_fe->ops.release(priv->inner_fe);
 
 	kfree(priv);
-	module_put(THIS_MODULE);
 }
 
 static int tb100_fe_get_algo(struct dvb_frontend *fe)
@@ -1276,7 +1275,6 @@ struct dvb_frontend *hydra_fe_sat_attach(void *fw_ver_ptr, u8 dev_id,
 	mutex_unlock(&hydra_global_lock);
 	pr_info("tb100_hydra: Attached demod %u (ts_clk_phase=%d)\n",
 		demod_idx, ts_clk_phase);
-        try_module_get(THIS_MODULE);
 	return &priv->outer_fe;
 }
 EXPORT_SYMBOL(hydra_fe_sat_attach);
