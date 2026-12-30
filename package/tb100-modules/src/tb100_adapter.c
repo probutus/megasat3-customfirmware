@@ -116,7 +116,7 @@ static int tb100_lpu_pump_fn(void *data)
 
 	/* Warten bis mdev -s das Device /dev/dvb/adapterX/sec0 angelegt hat (max. 10s) */
 	for (retry = 0; retry < 50 && !kthread_should_stop(); retry++) {
-		filp = filp_open(devpath, O_RDONLY, 0);
+		filp = filp_open(devpath, O_RDONLY|O_NONBLOCK, 0);
 		if (!IS_ERR(filp))
 			break;
 		filp = NULL;
