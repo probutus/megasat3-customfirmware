@@ -542,8 +542,8 @@ static int sleep(struct dvb_frontend *fe)
 			if (p->tuner_in_use == state->tuner)
 				break;
 		}
-		if (&p->mxl == &state->base->mxls)
-			enable_tuner(state, state->tuner, 0);
+		/*if (&p->mxl == &state->base->mxls)
+			enable_tuner(state, state->tuner, 0);DONE BY stack */
 		mutex_unlock(&state->base->tune_lock);
 	}
 	return 0;
@@ -1406,9 +1406,9 @@ struct dvb_frontend *mxl5xx_attach(struct i2c_adapter *i2c,
 
 	base = match_base(i2c, cfg->adr);
 	if (base) {
-		base->count++;
-		if (base->count > base->demod_num)
+		if (base->count >= base->demod_num)
 			goto fail;
+		base->count++;
 		state->base = base;
 	} else {
 		base = kzalloc(sizeof(struct mxl_base), GFP_KERNEL);

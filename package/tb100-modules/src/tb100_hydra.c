@@ -756,6 +756,8 @@ static int tb100_fe_sleep(struct dvb_frontend *fe)
 
 	priv->last_freq = 0;
 	ret = tb100_fe_set_voltage(fe, SEC_VOLTAGE_OFF);
+        if (priv->inner_fe && priv->inner_fe->ops.sleep) 
+                priv->inner_fe->ops.sleep(priv->inner_fe);
 	if (saved_volt != SEC_VOLTAGE_OFF)
 		priv->voltage = saved_volt;
 	return ret;
@@ -763,8 +765,20 @@ static int tb100_fe_sleep(struct dvb_frontend *fe)
 
 static void tb100_fe_release(struct dvb_frontend *fe)
 {
-	/* Lebenszyklus wird über tb100_detach_mxl5xx beim Modul-Entladen verwaltet,
-	 * nicht beim Schließen eines Userspace-File-Descriptors! */
+	struct tb100_fe_priv *priv = fe ? fe->demodulator_priv : NULL;
+
+	if (!priv)
+		return;
+
+	mutex_lock(&hydra_global_lock);
+	list_del(&priv->list);
+	mutex_unlock(&hydra_global_lock);
+
+	if (priv->inner_fe && priv->inner_fe->ops.release)
+		priv->inner_fe->ops.release(priv->inner_fe);
+
+	kfree(priv);
+	module_put(THIS_MODULE);
 }
 
 static int tb100_fe_get_algo(struct dvb_frontend *fe)
@@ -1257,7 +1271,9 @@ struct dvb_frontend *hydra_fe_sat_attach(void *fw_ver_ptr, u8 dev_id,
 	priv->outer_fe.ops = tb100_outer_ops;
 	priv->outer_fe.demodulator_priv = priv;
 
+	mutex_lock(&hydra_global_lock);
 	list_add_tail(&priv->list, &hdev->fe_list);
+	mutex_unlock(&hydra_global_lock);
 	pr_info("tb100_hydra: Attached demod %u (ts_clk_phase=%d)\n",
 		demod_idx, ts_clk_phase);
         try_module_get(THIS_MODULE);

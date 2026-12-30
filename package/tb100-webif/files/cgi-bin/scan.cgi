@@ -151,6 +151,9 @@ cat << HTML
 </main>
 
 <script>
+<script>
+var pollTimer = null;
+
 function pollScanLog() {
   fetch('/cgi-bin/scan.cgi?log=1')
     .then(function(res) { return res.text(); })
@@ -180,11 +183,17 @@ function pollScanLog() {
         btn.disabled = false;
         btn.textContent = 'Konfiguration speichern & Suchlauf starten';
         st.textContent = 'Abgeschlossen / Bereit';
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
       }
     });
 }
 
-setInterval(pollScanLog, 3000);
+if ($([ "$SCAN_RUNNING" -eq 1 ] && echo 'true' || echo 'false')) {
+  pollTimer = setInterval(pollScanLog, 3000);
+}
 </script>
 
 </body>

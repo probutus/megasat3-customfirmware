@@ -10,6 +10,8 @@
 #include <linux/kthread.h>
 #include <linux/delay.h>
 #include <linux/mutex.h>
+#include <linux/sched.h>
+#include <linux/wait.h>
 #include <linux/dvb/dmx.h>
 #include <asm/uaccess.h>
 
@@ -88,6 +90,7 @@ static int tb100_lpu_pump_fn(void *data)
 {
 	struct tb100_adapter_priv *priv = data;
 	struct file *filp = NULL;
+	struct sched_param param = { .sched_priority = 10 };
 	char devpath[64];
 	u8 *buf;
 	mm_segment_t old_fs;
@@ -96,9 +99,13 @@ static int tb100_lpu_pump_fn(void *data)
 	int adap_num = priv->dvb_adapter ? priv->dvb_adapter->num : -1;
 	int retry;
 
-	pr_info("tb100_adapter[%d]: LPU pump thread starting (minor=%d)...\n",
-	        adap_num, priv->sec_dev_copy.minor);
+	/* Echtzeit-Priorität setzen, damit 8 Streams nicht verdrängt werden */
+	sched_setscheduler(current, SCHED_FIFO, &param);
 
+	pr_info("tb100_adapter[%d]: LPU pump thread starting (minor=%d)...\n",
+		adap_num, priv->sec_dev_copy.minor);
+
+	/* 64 KB Puffer (348 * 188 Bytes) */
 	buf = kmalloc(188 * 348, GFP_KERNEL);
 	if (!buf) {
 		pr_err("tb100_adapter[%d]: kmalloc failed for LPU buffer\n", adap_num);
@@ -109,7 +116,7 @@ static int tb100_lpu_pump_fn(void *data)
 
 	/* Warten bis mdev -s das Device /dev/dvb/adapterX/sec0 angelegt hat (max. 10s) */
 	for (retry = 0; retry < 50 && !kthread_should_stop(); retry++) {
-		filp = filp_open(devpath, O_RDONLY | O_NONBLOCK, 0);
+		filp = filp_open(devpath, O_RDONLY, 0);
 		if (!IS_ERR(filp))
 			break;
 		filp = NULL;
@@ -127,6 +134,7 @@ static int tb100_lpu_pump_fn(void *data)
 
 	if (filp->f_op && filp->f_op->unlocked_ioctl) {
 		long r1, r2, r3;
+
 		old_fs = get_fs();
 		set_fs(KERNEL_DS);
 		val = 0;
@@ -134,8 +142,9 @@ static int tb100_lpu_pump_fn(void *data)
 		r2 = filp->f_op->unlocked_ioctl(filp, LPU_IOC_GET_CFG, (unsigned long)&val);
 		r3 = filp->f_op->unlocked_ioctl(filp, LPU_IOC_SET_CFG, 0);
 		set_fs(old_fs);
+
 		pr_info("tb100_adapter[%d]: LPU ioctls: reset=%ld get_cfg=%ld (val=0x%x) set_cfg=%ld\n",
-		        adap_num, r1, r2, val, r3);
+			adap_num, r1, r2, val, r3);
 	} else {
 		pr_warn("tb100_adapter[%d]: %s has no unlocked_ioctl\n", adap_num, devpath);
 	}
@@ -149,20 +158,51 @@ static int tb100_lpu_pump_fn(void *data)
 		set_fs(old_fs);
 
 		if (n >= 188) {
-			if (priv->dmxdev && priv->dmxdev->dvr_buffer.data) {
-				ssize_t free_sp = dvb_ringbuffer_free(&priv->dmxdev->dvr_buffer);
-				ssize_t to_write = (n <= free_sp) ? n : (free_sp - (free_sp % 188));
+			size_t offset = 0;
+			n -= (n % 188);
+
+			while (offset < n && !kthread_should_stop()) {
+				ssize_t free_sp, to_write = 0;
+
+				if (!priv->dmxdev || !priv->dmxdev->dvr_buffer.data)
+					break;
+
+				spin_lock_irq(&priv->dmxdev->lock);
+				free_sp = dvb_ringbuffer_free(&priv->dmxdev->dvr_buffer);
+				free_sp -= (free_sp % 188);
+				to_write = min_t(ssize_t, n - offset, free_sp);
+
 				if (to_write >= 188) {
-					dvb_ringbuffer_write(&priv->dmxdev->dvr_buffer, buf, to_write);
+					dvb_ringbuffer_write(&priv->dmxdev->dvr_buffer,
+							     buf + offset, to_write);
+					offset += to_write;
+				}
+				spin_unlock_irq(&priv->dmxdev->lock);
+
+				if (to_write >= 188) {
 					wake_up_interruptible(&priv->dmxdev->dvr_buffer.queue);
+				} else {
+					wait_event_interruptible_timeout(
+						priv->dmxdev->dvr_buffer.queue,
+						dvb_ringbuffer_free(&priv->dmxdev->dvr_buffer) >= (188 * 64) ||
+						kthread_should_stop(),
+						msecs_to_jiffies(5));
 				}
 			}
-			msleep_interruptible(10);
-		} else if (n < 0 && n != -EAGAIN && n != -EWOULDBLOCK) {
-			pr_err_ratelimited("tb100_adapter[%d]: LPU read error: %zd\n", adap_num, n);
-			msleep_interruptible(50);
+
+			/* Wenn der LPU-Treiber nur kleine Häppchen (< 32 KB) geliefert hat,
+			 * 2-3 ms warten, damit sich ein großer DMA-Block ansammelt (spart massiv CPU) */
+			if (n < (188 * 174))
+				usleep_range(2000, 3000);
+
+		} else if (n == -EAGAIN || n == -EWOULDBLOCK || n == 0) {
+			usleep_range(3000, 5000);
 		} else {
-			msleep_interruptible(25);
+			if (n != -ERESTARTSYS && n != -EINTR) {
+				pr_err_ratelimited("tb100_adapter[%d]: LPU read error: %zd\n",
+						   adap_num, n);
+				msleep_interruptible(20);
+			}
 		}
 	}
 
@@ -236,6 +276,7 @@ static int tb100_adapter_probe(struct platform_device *pdev)
 	if (!child_np)
 		return -EINVAL;
 	ts_mux_pdev = of_find_device_by_node(child_np);
+	of_node_put(child_np);
 	if (!ts_mux_pdev)
 		return -EINVAL;
 
@@ -246,6 +287,7 @@ static int tb100_adapter_probe(struct platform_device *pdev)
 	if (!child_np)
 		return -EINVAL;
 	wfb_pdev = of_find_device_by_node(child_np);
+	of_node_put(child_np);
 	if (!wfb_pdev)
 		return -EINVAL;
 
@@ -256,6 +298,7 @@ static int tb100_adapter_probe(struct platform_device *pdev)
 	if (!child_np)
 		return -EINVAL;
 	sp_pdev = of_find_device_by_node(child_np);
+	of_node_put(child_np);
 	if (!sp_pdev)
 		return -EINVAL;
 
@@ -412,9 +455,11 @@ static int tb100_adapter_remove(struct platform_device *pdev)
 		return 0;
 
 	if (priv->pump_task) {
+		send_sig(SIGKILL, priv->pump_task, 1);
 		kthread_stop(priv->pump_task);
 		priv->pump_task = NULL;
 	}
+
 
 	tb100_demux_release(priv->demux);
 	tb100_dvblpu_destroy(priv->dvblpu);

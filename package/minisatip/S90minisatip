@@ -55,23 +55,26 @@ start() {
         esac
     fi
 
-    E_ARGS=""
-    if [ "$LNB_MODE" = "quattro" ]; then
-        E_ARGS="-e 0 -e 1 -e 2 -e 3 -e 4 -e 5 -e 6 -e 7"
-    elif [ "$ACTIVE_PORTS" -gt 0 ] 2>/dev/null; then
-        [ $((ACTIVE_PORTS & 1)) -ne 0 ] && E_ARGS="$E_ARGS -e 0"
-        [ $((ACTIVE_PORTS & 2)) -ne 0 ] && E_ARGS="$E_ARGS -e 1"
-        [ $((ACTIVE_PORTS & 4)) -ne 0 ] && E_ARGS="$E_ARGS -e 2"
-        [ $((ACTIVE_PORTS & 8)) -ne 0 ] && E_ARGS="$E_ARGS -e 3"
-    else
-        E_ARGS="-e ${DEFAULT_TUNER:-0}"
-    fi
+    E_ARGS=""                                                                
+    if [ "$LNB_MODE" = "quattro" ]; then                                     
+        E_ARGS="-e 0-7"                                                                  
+    elif [ "$ACTIVE_PORTS" -gt 0 ] 2>/dev/null; then                                     
+        PORTS=""                                                                         
+        [ $((ACTIVE_PORTS & 1)) -ne 0 ] && PORTS="${PORTS:+$PORTS,}0"                    
+        [ $((ACTIVE_PORTS & 2)) -ne 0 ] && PORTS="${PORTS:+$PORTS,}1"                    
+        [ $((ACTIVE_PORTS & 4)) -ne 0 ] && PORTS="${PORTS:+$PORTS,}2"                    
+        [ $((ACTIVE_PORTS & 8)) -ne 0 ] && PORTS="${PORTS:+$PORTS,}3"                    
+        [ -n "$PORTS" ] && E_ARGS="-e $PORTS"                                            
+    else                                                                                 
+        E_ARGS="-e ${DEFAULT_TUNER:-0}"                                                  
+    fi  
 
-    ARGS="-R /usr/share/minisatip/html -b 3760000:8000000 -9 -o 127.0.0.1"
+    ARGS="-R /usr/share/minisatip/html -b 3760000:3760000 -9 -o 127.0.0.1"
+    ARGS="$ARGS -i 10 -H 10:50 -M *:0-0"
     ARGS="$ARGS --delsys 0:dvbs2,1:dvbs2,2:dvbs2,3:dvbs2,4:dvbs2,5:dvbs2,6:dvbs2,7:dvbs2"
     ARGS="$ARGS --adapter-timeout *:0 $E_ARGS"
 
-    start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- $ARGS
+    start-stop-daemon -S -b -m -N -10 -p "$PIDFILE" -x "$DAEMON" -- $ARGS
 }
 
 stop() {
