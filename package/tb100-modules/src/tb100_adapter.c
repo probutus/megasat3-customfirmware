@@ -38,8 +38,7 @@ struct tb100_adapter_priv {
 	struct tb100_dvblpu *dvblpu;     /* Offset 0x0c */
 
 	/* Native LPU -> DVR0 Kernel-Brücke */
-	struct dvb_device sec_dev_copy;
-	const struct file_operations *sec_fops;
+	struct dvb_device *sec_dev;
 	struct dvb_device *dvr_dev;
 	struct dvb_device *dmx_dev;
 	struct dmxdev *dmxdev;
@@ -110,30 +109,29 @@ static int tb100_wrap_sec_open(struct inode *inode, struct file *file)
 
 	priv = container_of(dvbdev->fops, struct tb100_adapter_priv, wrap_sec_fops);
 
-	/* Kernel-Pump-Thread darf direkt durchgreifen */
-	if (current == priv->pump_task)
-		return priv->orig_sec_fops.open(inode, file);
-
-	/* 1. Pump-Thread anweisen, sec0 freizugeben */
+	/* 1. Pump-Thread anweisen, seinen internen LPU-Kontext freizugeben */
 	if (atomic_cmpxchg(&priv->userspace_zc_active, 0, 1) != 0)
 		return -EBUSY;
 
 	wake_up_interruptible(&priv->pump_wq);
 
-	/* 2. Maximal 500ms warten, bis der Pump-Thread filp_close() abgeschlossen hat */
+	/* 2. Warten, bis der Pump-Thread orig_sec_fops.release() abgeschlossen hat */
 	if (!wait_event_timeout(priv->pump_wq,
 				atomic_read(&priv->userspace_zc_active) == 2,
-				msecs_to_jiffies(500))) {
-		pr_warn("tb100_adapter[%d]: timeout waiting for pump thread release\n",
-			priv->dvb_adapter ? priv->dvb_adapter->num : -1);
+				msecs_to_jiffies(1000))) {
+		pr_err("tb100_adapter[%d]: timeout waiting for pump thread release (state=%d)\n",
+		       priv->dvb_adapter ? priv->dvb_adapter->num : -1,
+		       atomic_read(&priv->userspace_zc_active));
 		atomic_set(&priv->userspace_zc_active, 0);
 		wake_up_interruptible(&priv->pump_wq);
 		return -EBUSY;
 	}
 
-	/* 3. Reguläres open() des LPU-Treibers aufrufen */
+	/* 3. Reguläres open() des LPU-Treibers für Userspace aufrufen */
 	ret = priv->orig_sec_fops.open(inode, file);
 	if (ret < 0) {
+		pr_err("tb100_adapter[%d]: orig_sec_fops.open failed: %d\n",
+		       priv->dvb_adapter ? priv->dvb_adapter->num : -1, ret);
 		atomic_set(&priv->userspace_zc_active, 0);
 		wake_up_interruptible(&priv->pump_wq);
 		return ret;
@@ -153,10 +151,6 @@ static int tb100_wrap_sec_release(struct inode *inode, struct file *file)
 
 	spin_lock_irqsave(&tb100_adapter_list_lock, flags);
 	list_for_each_entry(iter, &tb100_adapter_list, list) {
-		if (current == iter->pump_task) {
-			priv = iter;
-			break;
-		}
 		if (iter->active_sec_file == file) {
 			priv = iter;
 			priv->active_sec_file = NULL;
@@ -168,7 +162,7 @@ static int tb100_wrap_sec_release(struct inode *inode, struct file *file)
 	if (priv && priv->orig_sec_fops.release)
 		ret = priv->orig_sec_fops.release(inode, file);
 
-	if (priv && current != priv->pump_task) {
+	if (priv) {
 		pr_info("tb100_adapter[%d]: sec0 released by userspace, resuming kernel pump\n",
 			priv->dvb_adapter->num);
 		atomic_set(&priv->userspace_zc_active, 0);
@@ -177,70 +171,68 @@ static int tb100_wrap_sec_release(struct inode *inode, struct file *file)
 
 	return ret;
 }
-static struct file *tb100_open_lpu_kernel(struct tb100_adapter_priv *priv, const char *devpath)
+static int tb100_open_lpu_internal(struct tb100_adapter_priv *priv, struct file *dummy_file)
 {
-	struct file *filp;
 	mm_segment_t old_fs;
 	u32 val = 0;
+	int ret;
 	int adap_num = priv->dvb_adapter ? priv->dvb_adapter->num : -1;
 
-	filp = filp_open(devpath, O_RDONLY | O_NONBLOCK, 0);
-	if (IS_ERR(filp))
-		return NULL;
+	if (!priv->sec_dev || !priv->orig_sec_fops.open)
+		return -ENODEV;
 
-	if (filp->f_op && filp->f_op->unlocked_ioctl) {
+	memset(dummy_file, 0, sizeof(*dummy_file));
+	dummy_file->f_flags = O_RDONLY | O_NONBLOCK;
+	dummy_file->private_data = priv->sec_dev;
+
+	ret = priv->orig_sec_fops.open(NULL, dummy_file);
+	if (ret < 0)
+		return ret;
+
+	if (priv->orig_sec_fops.unlocked_ioctl) {
 		long r1, r2, r3;
 
 		old_fs = get_fs();
 		set_fs(KERNEL_DS);
 		val = 0;
-		r1 = filp->f_op->unlocked_ioctl(filp, LPU_IOC_RESET, 0);
-		r2 = filp->f_op->unlocked_ioctl(filp, LPU_IOC_GET_CFG, (unsigned long)&val);
-		r3 = filp->f_op->unlocked_ioctl(filp, LPU_IOC_SET_CFG, 0);
+		r1 = priv->orig_sec_fops.unlocked_ioctl(dummy_file, LPU_IOC_RESET, 0);
+		r2 = priv->orig_sec_fops.unlocked_ioctl(dummy_file, LPU_IOC_GET_CFG, (unsigned long)&val);
+		r3 = priv->orig_sec_fops.unlocked_ioctl(dummy_file, LPU_IOC_SET_CFG, 0);
 		set_fs(old_fs);
 
-		pr_info("tb100_adapter[%d]: LPU ioctls: reset=%ld get_cfg=%ld (val=0x%x) set_cfg=%ld\n",
+		pr_info("tb100_adapter[%d]: LPU internal init: reset=%ld get_cfg=%ld (val=0x%x) set_cfg=%ld\n",
 			adap_num, r1, r2, val, r3);
 	}
 
-	return filp;
+	return 0;
+}
+
+static void tb100_close_lpu_internal(struct tb100_adapter_priv *priv, struct file *dummy_file)
+{
+	if (priv->orig_sec_fops.release)
+		priv->orig_sec_fops.release(NULL, dummy_file);
+	memset(dummy_file, 0, sizeof(*dummy_file));
 }
 
 static int tb100_lpu_pump_fn(void *data)
 {
 	struct tb100_adapter_priv *priv = data;
-	struct file *filp = NULL;
+	struct file dummy_file;
+	bool lpu_open = false;
 	struct sched_param param = { .sched_priority = 10 };
-	char devpath[64];
 	u8 *buf;
 	mm_segment_t old_fs;
 	loff_t pos = 0;
 	int adap_num = priv->dvb_adapter ? priv->dvb_adapter->num : -1;
-	int retry;
 
-	/* Echtzeit-Priorität setzen, damit 8 Streams nicht verdrängt werden */
 	sched_setscheduler(current, SCHED_FIFO, &param);
 
-	pr_info("tb100_adapter[%d]: LPU pump thread starting (minor=%d)...\n",
-		adap_num, priv->sec_dev_copy.minor);
+	pr_info("tb100_adapter[%d]: LPU pump thread starting...\n", adap_num);
 
-	/* 64 KB Puffer (348 * 188 Bytes) */
 	buf = kmalloc(188 * 348, GFP_KERNEL);
 	if (!buf) {
 		pr_err("tb100_adapter[%d]: kmalloc failed for LPU buffer\n", adap_num);
 		return -ENOMEM;
-	}
-
-	snprintf(devpath, sizeof(devpath), "/dev/dvb/adapter%d/sec0", adap_num);
-
-	/* Warten bis mdev -s das Device /dev/dvb/adapterX/sec0 angelegt hat (max. 10s) */
-	for (retry = 0; retry < 50 && !kthread_should_stop(); retry++) {
-		if (atomic_read(&priv->userspace_zc_active) != 0)
-			break;
-		filp = tb100_open_lpu_kernel(priv, devpath);
-		if (filp)
-			break;
-		msleep(200);
 	}
 
 	while (!kthread_should_stop()) {
@@ -248,9 +240,9 @@ static int tb100_lpu_pump_fn(void *data)
 
 		/* 1. Prüfen, ob Userspace (minisatip) Zero-Copy angefordert hat */
 		if (atomic_read(&priv->userspace_zc_active) == 1) {
-			if (filp) {
-				filp_close(filp, NULL);
-				filp = NULL;
+			if (lpu_open) {
+				tb100_close_lpu_internal(priv, &dummy_file);
+				lpu_open = false;
 			}
 			atomic_set(&priv->userspace_zc_active, 2);
 			wake_up_interruptible(&priv->pump_wq);
@@ -260,18 +252,22 @@ static int tb100_lpu_pump_fn(void *data)
 			continue;
 		}
 
-		/* 2. Falls Device nach Zero-Copy wieder benötigt wird: neu öffnen */
-		if (!filp) {
-			filp = tb100_open_lpu_kernel(priv, devpath);
-			if (!filp) {
-				msleep_interruptible(100);
+		/* 2. Internes LPU-Handle öffnen, falls noch nicht aktiv */
+		if (!lpu_open) {
+			if (tb100_open_lpu_internal(priv, &dummy_file) == 0) {
+				lpu_open = true;
+			} else {
+				wait_event_interruptible_timeout(priv->pump_wq,
+					atomic_read(&priv->userspace_zc_active) != 0 || kthread_should_stop(),
+					msecs_to_jiffies(50));
 				continue;
 			}
 		}
 
+		/* 3. Regulärer LPU -> DVR0 Pump-Betrieb */
 		old_fs = get_fs();
 		set_fs(KERNEL_DS);
-		n = filp->f_op->read(filp, (char __user *)buf, 188 * 348, &pos);
+		n = priv->orig_sec_fops.read(&dummy_file, (char __user *)buf, 188 * 348, &pos);
 		set_fs(old_fs);
 
 		if (n >= 188) {
@@ -309,22 +305,29 @@ static int tb100_lpu_pump_fn(void *data)
 				}
 			}
 
-			if (n < (188 * 174))
-				usleep_range(2000, 3000);
+			if (n < (188 * 174) && atomic_read(&priv->userspace_zc_active) == 0) {
+				wait_event_interruptible_timeout(priv->pump_wq,
+					atomic_read(&priv->userspace_zc_active) != 0 || kthread_should_stop(),
+					msecs_to_jiffies(3));
+			}
 
 		} else if (n == -EAGAIN || n == -EWOULDBLOCK || n == 0) {
-			usleep_range(3000, 5000);
+			wait_event_interruptible_timeout(priv->pump_wq,
+				atomic_read(&priv->userspace_zc_active) != 0 || kthread_should_stop(),
+				msecs_to_jiffies(4));
 		} else {
 			if (n != -ERESTARTSYS && n != -EINTR) {
 				pr_err_ratelimited("tb100_adapter[%d]: LPU read error: %zd\n",
 						   adap_num, n);
-				msleep_interruptible(20);
+				wait_event_interruptible_timeout(priv->pump_wq,
+					atomic_read(&priv->userspace_zc_active) != 0 || kthread_should_stop(),
+					msecs_to_jiffies(20));
 			}
 		}
 	}
 
-	if (filp)
-		filp_close(filp, NULL);
+	if (lpu_open)
+		tb100_close_lpu_internal(priv, &dummy_file);
 	kfree(buf);
 	pr_info("tb100_adapter[%d]: LPU pump thread stopped cleanly\n", adap_num);
 	return 0;
@@ -493,11 +496,11 @@ err_detach_wrap:
 	}
 
 	{
-		struct dvb_device *dvbdev, *secdev = NULL;
+		struct dvb_device *dvbdev;
 
 		list_for_each_entry(dvbdev, &priv->dvb_adapter->device_list, list_head) {
 			if (dvbdev->type == DVB_DEVICE_SEC)
-				secdev = dvbdev;
+				priv->sec_dev = dvbdev;
 			else if (dvbdev->type == DVB_DEVICE_DVR)
 				priv->dvr_dev = dvbdev;
 			else if (dvbdev->type == DVB_DEVICE_DEMUX)
@@ -511,21 +514,19 @@ err_detach_wrap:
 			priv->dmx_dev->fops = &priv->wrap_dmx_fops;
 		}
 
-		if (secdev && secdev->fops) {
-			priv->orig_sec_fops = *secdev->fops;
-			priv->wrap_sec_fops = *secdev->fops;
+		if (priv->sec_dev && priv->sec_dev->fops) {
+			priv->orig_sec_fops = *priv->sec_dev->fops;
+			priv->wrap_sec_fops = *priv->sec_dev->fops;
 			priv->wrap_sec_fops.open = tb100_wrap_sec_open;
 			priv->wrap_sec_fops.release = tb100_wrap_sec_release;
-			secdev->fops = &priv->wrap_sec_fops;
+			priv->sec_dev->fops = &priv->wrap_sec_fops;
 		}
 
 		spin_lock(&tb100_adapter_list_lock);
 		list_add(&priv->list, &tb100_adapter_list);
 		spin_unlock(&tb100_adapter_list_lock);
 
-		if (secdev && priv->dvr_dev) {
-			priv->sec_dev_copy = *secdev;
-			priv->sec_fops = secdev->fops;
+		if (priv->sec_dev && priv->dvr_dev) {
 			priv->dmxdev = priv->dvr_dev->priv;
 			priv->pump_task = kthread_run(tb100_lpu_pump_fn, priv,
 			                              "tb100_lpu_%d", priv->dvb_adapter->num);
@@ -534,7 +535,7 @@ err_detach_wrap:
 				       priv->dvb_adapter->num);
 				priv->pump_task = NULL;
 			} else {
-				dev_info(dev, "Adapter %d: native LPU -> dvr0 kernel pump active (Zero-Copy interlock ready)\n",
+				dev_info(dev, "Adapter %d: native LPU -> dvr0 kernel pump active (Zero-Copy interlock v2)\n",
 				         priv->dvb_adapter->num);
 			}
 		}
@@ -626,7 +627,7 @@ static struct platform_driver tb100_adapter_plat_driver = {
 
 module_platform_driver(tb100_adapter_plat_driver);
 
-MODULE_VERSION("0.2.7");
+MODULE_VERSION("0.2.8");
 MODULE_DESCRIPTION("Generic DVB framework adapter driver with native LPU->DVR pump & Zero-Copy interlock for Abilis TB100.");
 MODULE_AUTHOR("Christian Ruppert <christian.ruppert@abilis.com>");
 MODULE_LICENSE("GPL");

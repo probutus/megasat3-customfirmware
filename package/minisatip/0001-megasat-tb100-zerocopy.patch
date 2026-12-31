@@ -1,0 +1,327 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -257,6 +257,7 @@
+     src/utils/ticks.cpp
+     src/utils/uuid.cpp
+     src/dvb.cpp
++    src/megasat.cpp
+     src/pmt.cpp
+     src/tables.cpp
+     src/dvbapi.cpp
+--- a/src/adapter.h
++++ b/src/adapter.h
+@@ -111,6 +111,7 @@
+     int do_tune;
+     int force_close;
+     unsigned char *buf; // 7 rtp packets = MAX_PACK, 7 frames / packet
++    void *ms;
+     int64_t rtime;
+     int new_gs;
+     int status, status_cnt, fast_status;
+--- a/src/adapter.cpp
++++ b/src/adapter.cpp
+@@ -36,6 +36,7 @@
+ #include "api/symbols.h"
+ #include "api/variables.h"
+ #include "dvb.h"
++#include "megasat.h"
+ #include "dvbapi.h"
+ #include "pmt.h"
+ #include "socketworks.h"
+@@ -245,12 +246,18 @@
+ }
+ 
+ void adapter_set_dvr(adapter *ad) {
++    socket_action act = ad->ms ? (socket_action)megasat_read_dmx : (socket_action)read_dmx;
+     ad->sock =
+-        sockets_add(ad->dvr, NULL, ad->id, TYPE_DVR, (socket_action)read_dmx,
++        sockets_add(ad->dvr, NULL, ad->id, TYPE_DVR, act,
+                     (socket_action)close_adapter_for_socket,
+                     (socket_action)adapter_timeout);
+-    memset(ad->buf, 0, static_cast<size_t>(ad->lbuf + 1));
+-    set_socket_buffer(ad->sock, (unsigned char *)ad->buf, ad->lbuf);
++    if (!ad->ms && ad->buf) {
++        memset(ad->buf, 0, static_cast<size_t>(ad->lbuf + 1));
++        set_socket_buffer(ad->sock, (unsigned char *)ad->buf, ad->lbuf);
++    } else if (ad->ms) {
++        static unsigned char ms_dummy[16]; set_socket_buffer(ad->sock, ms_dummy, 8);
++        sockets_setread(ad->sock, (void *)megasat_dummy_read);
++    }
+     if (ad->adapter_timeout > 0)
+         sockets_timeout(ad->sock, ad->adapter_timeout);
+     if (opts.th_priority > 0)
+@@ -439,6 +446,8 @@
+     //      if(ad->dmx>0)close(ad->dmx);
+     if (ad->fe > 0)
+         close(ad->fe);
++    if (ad->ms)
++        megasat_close(ad);
+ #ifndef DISABLE_PMT
+     if (ad->ca_mask > 0)
+         pmt_close_device(ad);
+--- a/src/dvb.cpp
++++ b/src/dvb.cpp
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "dvb.h"
++#include "megasat.h"
+ #include "adapter.h"
+ #include "minisatip.h"
+ #include "pmt.h"
+@@ -895,13 +896,15 @@
+         ad->fn);
+     sprintf(buf, DEV_FRONTEND, ad->pa, ad->fn);
+     ad->fe = open(buf, O_RDWR | O_NONBLOCK);
+-    if (use_demux)
+-        sprintf(buf, DEV_DEMUX, ad->pa, ad->fn);
+-    else
+-        sprintf(buf, DEV_DVR, ad->pa, ad->fn);
+-
+-    ad->dvr =
+-        open(buf, use_demux ? O_RDWR | O_NONBLOCK : O_RDONLY | O_NONBLOCK);
++    if (megasat_detect_and_init(ad) <= 0) {
++        if (use_demux)
++            sprintf(buf, DEV_DEMUX, ad->pa, ad->fn);
++        else
++            sprintf(buf, DEV_DVR, ad->pa, ad->fn);
++
++        ad->dvr =
++            open(buf, use_demux ? O_RDWR | O_NONBLOCK : O_RDONLY | O_NONBLOCK);
++    }
+     if (ad->fe < 0 || ad->dvr < 0) {
+         sprintf(buf, DEV_FRONTEND, ad->pa, ad->fn);
+         LOG("Could not open %s in RW mode (fe: %d, dvr: %d) error %d: %s", buf,
+@@ -919,10 +922,12 @@
+     // a previous session, so the first demux pid uses DMX_SET_PES_FILTER.
+     ad->active_demux_pids = 0;
+     LOG("opened DVB adapter %d fe:%d dvr:%d", ad->id, ad->fe, ad->dvr);
+-    if (ioctl(ad->dvr, DMX_SET_BUFFER_SIZE, opts.dvr_buffer) < 0)
+-        LOG("couldn't set DVR buffer size error %d: %s", errno, strerror(errno))
+-    else
+-        LOG("DVR buffer set to %d bytes", opts.dvr_buffer);
++    if (!ad->ms) {
++        if (ioctl(ad->dvr, DMX_SET_BUFFER_SIZE, opts.dvr_buffer) < 0)
++            LOG("couldn't set DVR buffer size error %d: %s", errno, strerror(errno))
++        else
++            LOG("DVR buffer set to %d bytes", opts.dvr_buffer);
++    }
+ 
+     if (ad->is_fbc) {
+         if (ad->master_source >= 0) {
+@@ -2414,7 +2419,7 @@
+             // currently only independent CAMs (TBS, DD) have sec%d devices
+             // do not use them as DVB adapters too
+             sprintf(buf, DEV_SEC, i, j);
+-            if (!access(buf, W_OK)) {
++            if (!access(buf, W_OK) && !megasat_is_tb100(i)) {
+                 LOG("%s device found, this is a DDCI device", buf);
+                 continue;
+             }
+--- /dev/null
++++ b/src/megasat.h
+@@ -0,0 +1,14 @@
++#ifndef MEGASAT_H
++#define MEGASAT_H
++
++#include <stddef.h>
++#include "adapter.h"
++#include "socketworks.h"
++
++int megasat_is_tb100(int pa);
++int megasat_detect_and_init(adapter *ad);
++int megasat_dummy_read(int socket, void *buf, size_t len, void *ss, int *rv);
++int megasat_read_dmx(sockets *s);
++void megasat_close(adapter *ad);
++
++#endif
+--- /dev/null
++++ b/src/megasat.cpp
+@@ -0,0 +1,187 @@
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "adapter.h"
++#include "dvb.h"
++#include "megasat.h"
++#include "socketworks.h"
++#include "stream.h"
++#include "utils.h"
++
++#define TB100_LPU_PAGE_SZ    0x2000
++#define TB100_LPU_MMAP_SLOTS 32
++#define TB100_LPU_MMAP_SIZE  (TB100_LPU_PAGE_SZ * TB100_LPU_MMAP_SLOTS)
++
++#define LPU_IOC_RESET        0x40044c3d
++#define LPU_IOC_SET_CFG      0x40044c3b
++
++struct megasat_priv {
++    void *mmap_base;
++    int current_slot;
++    int first_packet_logged;
++};
++
++int megasat_is_tb100(int pa) {
++    char path[128], link[256];
++    snprintf(path, sizeof(path), "/sys/class/dvb/dvb%d.frontend0/device/driver", pa);
++    ssize_t len = readlink(path, link, sizeof(link) - 1);
++    if (len > 0) {
++        link[len] = '\0';
++        if (strstr(link, "tb100") != NULL)
++            return 1;
++    }
++    return 0;
++}
++
++static int megasat_hw_reset(int fd) {
++    ioctl(fd, LPU_IOC_RESET, 0);
++    return ioctl(fd, LPU_IOC_SET_CFG, 0x10000000 | 0x1f94);
++}
++
++int megasat_detect_and_init(adapter *ad) {
++    char sec_path[128];
++    snprintf(sec_path, sizeof(sec_path), "/dev/dvb/adapter%d/sec0", ad->pa);
++
++    if (!megasat_is_tb100(ad->pa) || access(sec_path, F_OK) != 0)
++        return 0;
++
++    int fd = open(sec_path, O_RDWR | O_NONBLOCK);
++    if (fd < 0) {
++        LOG("Megasat TB100: Could not open %s: %s (fallback to dvr0)",
++            sec_path, strerror(errno));
++        return 0;
++    }
++
++    if (megasat_hw_reset(fd) < 0) {
++        LOG("Megasat TB100: LPU_IOC_SET_CFG failed on %s: %s",
++            sec_path, strerror(errno));
++        close(fd);
++        return 0;
++    }
++
++    void *base = mmap(NULL, TB100_LPU_MMAP_SIZE, PROT_READ | PROT_WRITE,
++                      MAP_SHARED, fd, 0);
++    if (base == MAP_FAILED) {
++        LOG("Megasat TB100: mmap failed on %s: %s",
++            sec_path, strerror(errno));
++        close(fd);
++        return 0;
++    }
++
++    megasat_priv *priv = new megasat_priv();
++    if (!priv) {
++        munmap(base, TB100_LPU_MMAP_SIZE);
++        close(fd);
++        return 0;
++    }
++
++    priv->mmap_base = base;
++    priv->current_slot = 0;
++    priv->first_packet_logged = 0;
++
++    ad->dvr = fd;
++    ad->ms = priv;
++
++    LOG("Megasat TB100: Zero-Copy DMA active on adapter %d (%s)", ad->id, sec_path);
++    return 1;
++}
++
++int megasat_dummy_read(int socket, void *buf, size_t len, void *ss, int *rv) {
++    if (ss)
++        megasat_read_dmx((sockets *)ss);
++    if (rv)
++        *rv = 0;
++    return 1;
++}
++
++int megasat_read_dmx(sockets *s) {
++    adapter *ad = get_adapter(s->sid);
++    if (!ad || !ad->ms)
++        return read_dmx(s);
++
++    megasat_priv *priv = (megasat_priv *)ad->ms;
++    if (!priv->mmap_base)
++        return 0;
++
++    if (s->revents & (POLLERR | POLLHUP)) {
++        LOG("Megasat TB100: LPU overflow on adapter %d (revents=0x%x), resetting...",
++            ad->id, s->revents);
++        megasat_hw_reset(s->sock);
++        priv->current_slot = 0;
++        return 0;
++    }
++
++    int processed_slots = 0;
++
++    while (processed_slots < 8) {
++        if (processed_slots > 0) {
++            struct pollfd pfd;
++            pfd.fd = s->sock;
++            pfd.events = POLLIN;
++            pfd.revents = 0;
++            if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN))
++                break;
++        }
++
++        uint8_t *slot_ptr =
++            (uint8_t *)priv->mmap_base + (priv->current_slot * TB100_LPU_PAGE_SZ);
++
++        uint32_t valid_len = *(volatile uint32_t *)(slot_ptr + 0x1ffc);
++        if (valid_len == 0 || valid_len > 0x1ffc)
++            valid_len = 0x1f94;
++
++        valid_len -= (valid_len % 188);
++
++        if (!priv->first_packet_logged) {
++            LOG("Megasat TB100: First DMA slot on adapter %d (slot=%d, len=%u, sync=0x%02x)",
++                ad->id, priv->current_slot, valid_len, slot_ptr[0]);
++            priv->first_packet_logged = 1;
++        }
++
++        if (valid_len >= 188) {
++            unsigned char *orig_ad_buf = ad->buf;
++            int orig_ad_lbuf = ad->lbuf;
++            unsigned char *orig_s_buf = s->buf;
++            int orig_s_lbuf = s->lbuf;
++
++            ad->buf = slot_ptr;
++            ad->lbuf = valid_len;
++            s->buf = slot_ptr;
++            s->lbuf = valid_len;
++            s->rlen = valid_len;
++            read_dmx(s);
++
++            ad->buf = orig_ad_buf;
++            ad->lbuf = orig_ad_lbuf;
++            s->buf = orig_s_buf;
++            s->lbuf = orig_s_lbuf;
++            s->rlen = 0;
++        }
++
++        madvise(slot_ptr, TB100_LPU_PAGE_SZ, MADV_DONTNEED);
++
++        priv->current_slot = (priv->current_slot + 1) % TB100_LPU_MMAP_SLOTS;
++        processed_slots++;
++    }
++
++    return processed_slots > 0 ? 1 : 0;
++}
++
++void megasat_close(adapter *ad) {
++    megasat_priv *priv = (megasat_priv *)ad->ms;
++    if (!priv)
++        return;
++
++    if (priv->mmap_base)
++        munmap(priv->mmap_base, TB100_LPU_MMAP_SIZE);
++
++    delete priv;
++    ad->ms = NULL;
++}
