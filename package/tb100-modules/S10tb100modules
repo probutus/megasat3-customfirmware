@@ -11,10 +11,10 @@ start() {
     sleep 1
     mdev -s
 
-    echo "Renaming sec0 nodes to lpu0..."
-    for d in /dev/dvb/adapter*; do
-        [ -e "$d/sec0" ] && mv "$d/sec0" "$d/lpu0"
-    done
+#    echo "Renaming sec0 nodes to lpu0..."
+#    for d in /dev/dvb/adapter*; do
+#        [ -e "$d/sec0" ] && mv "$d/sec0" "$d/lpu0"
+#    done
 
     echo "Setting multicast route for SSDP/UPnP..."
     route add -net 224.0.0.0 netmask 240.0.0.0 dev eth0 2>/dev/null

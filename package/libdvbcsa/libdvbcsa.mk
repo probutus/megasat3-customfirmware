@@ -27,6 +27,10 @@ LIBDVBCSA_CONF_OPTS += --enable-altivec
 LIBDVBCSA_CONF_ENV = CFLAGS="$(TARGET_CFLAGS) -flax-vector-conversions"
 else
 LIBDVBCSA_CONF_OPTS += --disable-altivec
+LIBDVBCSA_CONF_OPTS += --enable-uint32
+LIBDVBCSA_CONF_ENV += CFLAGS="$(TARGET_CFLAGS) -O3"
 endif
 
 $(eval $(autotools-package))
+
+LIBDVBCSA_CONF_OPTS += --enable-uint32

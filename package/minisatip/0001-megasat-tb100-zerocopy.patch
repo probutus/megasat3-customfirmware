@@ -137,15 +137,13 @@
 +#endif
 --- /dev/null
 +++ b/src/megasat.cpp
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,146 @@
 +#include <errno.h>
 +#include <fcntl.h>
-+#include <poll.h>
 +#include <stdint.h>
 +#include <stdio.h>
 +#include <string.h>
 +#include <sys/ioctl.h>
-+#include <sys/mman.h>
 +#include <unistd.h>
 +
 +#include "adapter.h"
@@ -155,16 +153,13 @@
 +#include "stream.h"
 +#include "utils.h"
 +
-+#define TB100_LPU_PAGE_SZ    0x2000
-+#define TB100_LPU_MMAP_SLOTS 32
-+#define TB100_LPU_MMAP_SIZE  (TB100_LPU_PAGE_SZ * TB100_LPU_MMAP_SLOTS)
-+
 +#define LPU_IOC_RESET        0x40044c3d
++#define LPU_IOC_GET_CFG      0x80044c3c
 +#define LPU_IOC_SET_CFG      0x40044c3b
 +
++#define TB100_READ_CHUNK     (188 * 1024) /* 65424 Bytes (~64 KB) */
++
 +struct megasat_priv {
-+    void *mmap_base;
-+    int current_slot;
 +    int first_packet_logged;
 +};
 +
@@ -180,9 +175,11 @@
 +    return 0;
 +}
 +
-+static int megasat_hw_reset(int fd) {
++static int megasat_hw_init(int fd) {
++    uint32_t cfg = 0;
 +    ioctl(fd, LPU_IOC_RESET, 0);
-+    return ioctl(fd, LPU_IOC_SET_CFG, 0x10000000 | 0x1f94);
++    ioctl(fd, LPU_IOC_GET_CFG, &cfg);
++    return ioctl(fd, LPU_IOC_SET_CFG, 0);
 +}
 +
 +int megasat_detect_and_init(adapter *ad) {
@@ -192,24 +189,15 @@
 +    if (!megasat_is_tb100(ad->pa) || access(sec_path, F_OK) != 0)
 +        return 0;
 +
-+    int fd = open(sec_path, O_RDWR | O_NONBLOCK);
++    int fd = open(sec_path, O_RDONLY | O_NONBLOCK);
 +    if (fd < 0) {
 +        LOG("Megasat TB100: Could not open %s: %s (fallback to dvr0)",
 +            sec_path, strerror(errno));
 +        return 0;
 +    }
 +
-+    if (megasat_hw_reset(fd) < 0) {
++    if (megasat_hw_init(fd) < 0) {
 +        LOG("Megasat TB100: LPU_IOC_SET_CFG failed on %s: %s",
-+            sec_path, strerror(errno));
-+        close(fd);
-+        return 0;
-+    }
-+
-+    void *base = mmap(NULL, TB100_LPU_MMAP_SIZE, PROT_READ | PROT_WRITE,
-+                      MAP_SHARED, fd, 0);
-+    if (base == MAP_FAILED) {
-+        LOG("Megasat TB100: mmap failed on %s: %s",
 +            sec_path, strerror(errno));
 +        close(fd);
 +        return 0;
@@ -217,19 +205,15 @@
 +
 +    megasat_priv *priv = new megasat_priv();
 +    if (!priv) {
-+        munmap(base, TB100_LPU_MMAP_SIZE);
 +        close(fd);
 +        return 0;
 +    }
 +
-+    priv->mmap_base = base;
-+    priv->current_slot = 0;
 +    priv->first_packet_logged = 0;
-+
 +    ad->dvr = fd;
 +    ad->ms = priv;
 +
-+    LOG("Megasat TB100: Zero-Copy DMA active on adapter %d (%s)", ad->id, sec_path);
++    LOG("Megasat TB100: Direct LPU read active on adapter %d (%s)", ad->id, sec_path);
 +    return 1;
 +}
 +
@@ -247,80 +231,55 @@
 +        return read_dmx(s);
 +
 +    megasat_priv *priv = (megasat_priv *)ad->ms;
-+    if (!priv->mmap_base)
++    if (!ad->buf || ad->lbuf < 188)
 +        return 0;
 +
-+    if (s->revents & (POLLERR | POLLHUP)) {
-+        LOG("Megasat TB100: LPU overflow on adapter %d (revents=0x%x), resetting...",
-+            ad->id, s->revents);
-+        megasat_hw_reset(s->sock);
-+        priv->current_slot = 0;
++    int max_read = ad->lbuf - (ad->lbuf % 188);
++    if (max_read > TB100_READ_CHUNK)
++        max_read = TB100_READ_CHUNK;
++
++    ssize_t n = read(s->sock, ad->buf, max_read);
++    if (n < 0) {
++        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
++            return 0;
++        if (errno == EPIPE || errno == EIO) {
++            LOG("Megasat TB100: LPU overflow on adapter %d (errno=%d), resetting...",
++                ad->id, errno);
++            megasat_hw_init(s->sock);
++            return 0;
++        }
 +        return 0;
 +    }
 +
-+    int processed_slots = 0;
++    n -= (n % 188);
++    if (n < 188)
++        return 0;
 +
-+    while (processed_slots < 8) {
-+        if (processed_slots > 0) {
-+            struct pollfd pfd;
-+            pfd.fd = s->sock;
-+            pfd.events = POLLIN;
-+            pfd.revents = 0;
-+            if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN))
-+                break;
-+        }
-+
-+        uint8_t *slot_ptr =
-+            (uint8_t *)priv->mmap_base + (priv->current_slot * TB100_LPU_PAGE_SZ);
-+
-+        uint32_t valid_len = *(volatile uint32_t *)(slot_ptr + 0x1ffc);
-+        if (valid_len == 0 || valid_len > 0x1ffc)
-+            valid_len = 0x1f94;
-+
-+        valid_len -= (valid_len % 188);
-+
-+        if (!priv->first_packet_logged) {
-+            LOG("Megasat TB100: First DMA slot on adapter %d (slot=%d, len=%u, sync=0x%02x)",
-+                ad->id, priv->current_slot, valid_len, slot_ptr[0]);
-+            priv->first_packet_logged = 1;
-+        }
-+
-+        if (valid_len >= 188) {
-+            unsigned char *orig_ad_buf = ad->buf;
-+            int orig_ad_lbuf = ad->lbuf;
-+            unsigned char *orig_s_buf = s->buf;
-+            int orig_s_lbuf = s->lbuf;
-+
-+            ad->buf = slot_ptr;
-+            ad->lbuf = valid_len;
-+            s->buf = slot_ptr;
-+            s->lbuf = valid_len;
-+            s->rlen = valid_len;
-+            read_dmx(s);
-+
-+            ad->buf = orig_ad_buf;
-+            ad->lbuf = orig_ad_lbuf;
-+            s->buf = orig_s_buf;
-+            s->lbuf = orig_s_lbuf;
-+            s->rlen = 0;
-+        }
-+
-+        madvise(slot_ptr, TB100_LPU_PAGE_SZ, MADV_DONTNEED);
-+
-+        priv->current_slot = (priv->current_slot + 1) % TB100_LPU_MMAP_SLOTS;
-+        processed_slots++;
++    if (!priv->first_packet_logged) {
++        LOG("Megasat TB100: First direct read on adapter %d (bytes=%zd, sync=0x%02x)",
++            ad->id, n, ad->buf[0]);
++        priv->first_packet_logged = 1;
 +    }
 +
-+    return processed_slots > 0 ? 1 : 0;
++    unsigned char *orig_s_buf = s->buf;
++    int orig_s_lbuf = s->lbuf;
++
++    s->buf = ad->buf;
++    s->lbuf = (int)n;
++    s->rlen = (int)n;
++    read_dmx(s);
++
++    s->buf = orig_s_buf;
++    s->lbuf = orig_s_lbuf;
++    s->rlen = 0;
++
++    return 1;
 +}
 +
 +void megasat_close(adapter *ad) {
 +    megasat_priv *priv = (megasat_priv *)ad->ms;
 +    if (!priv)
 +        return;
-+
-+    if (priv->mmap_base)
-+        munmap(priv->mmap_base, TB100_LPU_MMAP_SIZE);
 +
 +    delete priv;
 +    ad->ms = NULL;
